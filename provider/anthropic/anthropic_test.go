@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Dream355873200/GoAgent/message"
+	"github.com/Dream355873200/GoAgent/provider"
 )
 
 func TestToolResultImageBecomesImageBlock(t *testing.T) {
@@ -39,5 +40,37 @@ func TestPlainToolResultUnchanged(t *testing.T) {
 	data, _ := json.Marshal(toolResultBlock(message.ContentBlock{Type: "tool_result", ForToolUseID: "t1", Text: "ok"}))
 	if !strings.Contains(string(data), `"text":"ok"`) {
 		t.Fatalf("普通结果应原样：%s", data)
+	}
+}
+
+func TestHistoryCacheBreakpointAndTTL(t *testing.T) {
+	p := New("test-key", WithModel("claude-sonnet-4-6"))
+	req := &provider.Request{
+		SystemBlocks: []provider.SystemBlock{{
+			Text:         "sys",
+			CacheControl: &provider.CacheControl{Type: "ephemeral", TTL: "1h"},
+		}},
+		Messages: []message.Message{
+			message.NewUserMessage("turn 1"),
+			message.NewAssistantMessage("reply 1"),
+			message.NewUserMessage("turn 2"),
+		},
+	}
+	params, err := p.buildParams(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, `"ttl":"1h"`) {
+		t.Fatalf("SystemBlock 应透传 1h TTL: %s", s)
+	}
+	// 自动在最后一条历史消息块上挂 cache_control
+	lastMsgRaw, _ := json.Marshal(params.Messages[len(params.Messages)-1])
+	if !strings.Contains(string(lastMsgRaw), `"cache_control":{"type":"ephemeral"}`) {
+		t.Fatalf("历史消息末尾块应自动挂载 cache_control 断点: %s", string(lastMsgRaw))
 	}
 }

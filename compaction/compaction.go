@@ -87,6 +87,15 @@ type Config struct {
 	// PromptFile 外部 compact prompt 文件路径（空则用嵌入默认值）。
 	PromptFile string
 
+	// ArtifactDir 超大工具结果落盘目录（非空时，L0 Budget 把超过 MaxResultSize 的非图片工具
+	// 结果写入该目录并替换为带路径+头尾预览的结构化引用，模型可按需用 Read 分段读取）。
+	ArtifactDir string
+
+	// DisableCachePreserving 关闭缓存友好压缩。默认（false）开启缓存友好模式：
+	// 日常轮次不改写已发送的早期历史消息（L2 已消费剥离与图片滑动回收延后到接近压缩边界
+	// 才一次性触发），避免 50%-80% 区间每轮击穿 Anthropic/OpenAI KV Prefix Cache。
+	DisableCachePreserving bool
+
 	// PostCompact 压缩后重注入源（可选）。每次实际压缩（Layer 4 摘要
 	// 成功 / 413 响应式压缩成功）完成后，逐个调用 Reminders，返回的
 	// 文本各自独立成 user 消息追加在压缩边界之后——重新注入被摘要
@@ -230,11 +239,11 @@ func NewManager(cfg Config) *Manager {
 	return &Manager{
 		config:        cfg,
 		enabledLayers: enabled,
-		budget:        &budgetCompressor{maxSize: cfg.MaxResultSize},
+		budget:        &budgetCompressor{maxSize: cfg.MaxResultSize, artifactDir: cfg.ArtifactDir},
 		snip:          &snipCompressor{tailBudgetRatio: cfg.TailBudgetRatio, protectTail: 4},
-		micro:         &microCompressor{},
+		micro:         &microCompressor{maxSize: cfg.MaxResultSize},
 		collapse:      &collapseCompressor{tailBudgetRatio: cfg.TailBudgetRatio, protectTail: 6},
-		auto:          &autoCompressor{summarizer: cfg.Summarizer, threshold: cfg.AutoCompactThreshold},
+		auto:          &autoCompressor{summarizer: cfg.Summarizer, threshold: cfg.AutoCompactThreshold, promptFile: cfg.PromptFile},
 	}
 }
 
@@ -268,69 +277,76 @@ func (m *Manager) Tracking() AutoCompactTracking {
 	return m.tracking
 }
 
-// Apply 按顺序在消息上运行启用的压缩层。
-// 返回处理后的消息和所有层释放的总 token 数。
-func (m *Manager) Apply(ctx context.Context, messages []message.Message, contextWindow int) ([]message.Message, int) {
-	totalFreed := 0
-	var freed int
+	// Apply 按顺序在消息上运行启用的压缩层。
+	// 返回处理后的消息和所有层释放的总 token 数。
+	func (m *Manager) Apply(ctx context.Context, messages []message.Message, contextWindow int) ([]message.Message, int) {
+		totalFreed := 0
+		var freed int
 
-	// Layer 0: Budget — 截断超大工具结果。
-	// TODO: 实现真正的磁盘持久化 + 引用替换（当前仅截断保留头尾）。
-	if m.enabledLayers[LayerBudget] {
-		messages, freed = m.budget.apply(messages)
-		totalFreed += freed
-	}
+		threshold := int(float64(contextWindow) * m.config.AutoCompactThreshold)
+		cachePreserving := !m.config.DisableCachePreserving
+		// 缓存友好模式：未达压缩阈值时不动早期图片与已消费工具结果，保持前缀字节级稳定以命中 KV Cache。
+		atCompactBoundary := !cachePreserving || estimateMessagesTokens(messages) > threshold
 
-	// Layer 2: Micro — 截断超长工具结果；仅在上下文达到压力阈值时
-	// 剥离已消费的工具结果（对齐 Claude Code：接近窗口上限才剥离，
-	// 而非每轮剥离，否则模型会因失忆反复读取同一批文件原地打转）。
-	if m.enabledLayers[LayerMicro] {
-		messages, freed = m.micro.apply(messages, contextWindow, m.config.MicroStripThreshold)
-		totalFreed += freed
-	}
-
-	// Layer 4: Auto — AI 辅助压缩，主路径：估算占用达到阈值且熔断未触发
-	// 时，直接调模型做语义摘要（上下文质量优于确定性截断/折叠）。
-	threshold := int(float64(contextWindow) * m.config.AutoCompactThreshold)
-	summaryOK := false
-	if !m.enabledLayers[LayerAuto] || m.CircuitBreakerTripped() {
-		// 未启用 L4 或熔断已触发：直接走确定性兜底。
-	} else if currentTokens := estimateMessagesTokens(messages); currentTokens <= threshold {
-		summaryOK = true // 未达压缩阈值：本轮无需任何压缩
-	} else {
-		compacted, err := m.auto.apply(ctx, messages, contextWindow)
-		if err == nil {
-			after := estimateMessagesTokens(compacted)
-			freed = currentTokens - after
+		// Layer 0: Budget — 超大工具结果落盘（ArtifactDir 非空）或安全截断。
+		if m.enabledLayers[LayerBudget] {
+			messages, freed = m.budget.apply(messages, atCompactBoundary)
 			totalFreed += freed
-			compacted = m.injectPostCompactReminders(ctx, compacted)
-			messages = compacted
-			// 摘要后仍超过阈值（例如保留的尾部本身就很大）视为失败：继续
-			// 每轮重新摘要只会烧钱，连续失败交给熔断器止损。
-			afterOK := after <= threshold
-			m.RecordAutocompactResult(afterOK, 0)
-			summaryOK = afterOK
-		} else {
-			m.RecordAutocompactResult(false, 0)
 		}
-	}
-	if summaryOK {
+
+		// Layer 2: Micro — 超长工具结果保护；缓存友好模式下仅在接近压缩边界（或关闭 L4 时）
+		// 执行历史剥离，避免 50%-80% 区间每轮改写早期消息击穿 KV Cache。
+		if m.enabledLayers[LayerMicro] {
+			stripThreshold := m.config.MicroStripThreshold
+			if cachePreserving && m.enabledLayers[LayerAuto] && !m.CircuitBreakerTripped() && !atCompactBoundary {
+				stripThreshold = -1
+			}
+			messages, freed = m.micro.apply(messages, contextWindow, stripThreshold, atCompactBoundary)
+			totalFreed += freed
+		}
+
+		// Layer 4: Auto — AI 辅助压缩，主路径：估算占用达到阈值且熔断未触发
+		// 时，直接调模型做语义摘要（上下文质量优于确定性截断/折叠）。
+		summaryOK := false
+		if !m.enabledLayers[LayerAuto] || m.CircuitBreakerTripped() {
+			// 未启用 L4 或熔断已触发：直接走确定性兜底。
+		} else if currentTokens := estimateMessagesTokens(messages); currentTokens <= threshold {
+			summaryOK = true // 未达压缩阈值：本轮无需任何压缩
+		} else {
+			compacted, err := m.auto.apply(ctx, messages, contextWindow)
+			if err == nil {
+				compacted = m.injectPostCompactReminders(ctx, compacted)
+				after := estimateMessagesTokens(compacted)
+				freed = currentTokens - after
+				if freed > 0 {
+					totalFreed += freed
+				}
+				messages = compacted
+				// 摘要（含压缩后重注入提醒）后仍超过阈值视为失败，由熔断器止损。
+				afterOK := after <= threshold
+				m.RecordAutocompactResult(afterOK, m.tracking.LastCompactedTurn+m.tracking.TurnsSinceCompact+1)
+				summaryOK = afterOK
+			} else {
+				m.RecordAutocompactResult(false, m.tracking.LastCompactedTurn+m.tracking.TurnsSinceCompact+1)
+			}
+		}
+		if summaryOK {
+			return messages, totalFreed
+		}
+
+		// Layer 1 + Layer 3: 确定性截断/折叠——降级为兜底：仅在未启用 L4、
+		// 摘要调用失败、或熔断已触发（模型路径当前不可用）时执行。
+		if m.enabledLayers[LayerSnip] {
+			messages, freed = m.snip.apply(messages, contextWindow)
+			totalFreed += freed
+		}
+		if m.enabledLayers[LayerCollapse] {
+			messages, freed = m.collapse.apply(messages, contextWindow)
+			totalFreed += freed
+		}
+
 		return messages, totalFreed
 	}
-
-	// Layer 1 + Layer 3: 确定性截断/折叠——降级为兜底：仅在未启用 L4、
-	// 摘要调用失败、或熔断已触发（模型路径当前不可用）时执行。
-	if m.enabledLayers[LayerSnip] {
-		messages, freed = m.snip.apply(messages, contextWindow)
-		totalFreed += freed
-	}
-	if m.enabledLayers[LayerCollapse] {
-		messages, freed = m.collapse.apply(messages, contextWindow)
-		totalFreed += freed
-	}
-
-	return messages, totalFreed
-}
 
 // HandleOverflow 尝试从 413 prompt-too-long 错误中恢复。
 // 返回恢复后的消息和恢复是否成功。
@@ -385,7 +401,8 @@ func recycleImageResult(messages []message.Message, i int, text string) (string,
 }
 
 type budgetCompressor struct {
-	maxSize int
+	maxSize     int
+	artifactDir string
 }
 
 // cowText 以写时复制的方式改写 result[i].Content[j].Text：每条消息首次被
@@ -401,7 +418,7 @@ func (c cowText) set(result []message.Message, i, j int, text string) {
 	result[i].Content[j].Text = text
 }
 
-func (b *budgetCompressor) apply(messages []message.Message) ([]message.Message, int) {
+func (b *budgetCompressor) apply(messages []message.Message, allowImageRecycle bool) ([]message.Message, int) {
 	freed := 0
 	cow := cowText{}
 	result := make([]message.Message, len(messages))
@@ -410,18 +427,34 @@ func (b *budgetCompressor) apply(messages []message.Message) ([]message.Message,
 		for j, block := range msg.Content {
 			if block.Type == "tool_result" && len(block.Text) > b.maxSize {
 				original := len(block.Text)
-				// 图片豁免：内联图片结果走统一回收策略（禁 head+tail 截断）
+				// 图片豁免：内联图片结果走统一回收策略（禁 head+tail 截断）；
+				// 缓存友好模式下未到压缩边界时不改写历史图片，避免每轮击穿 KV Cache。
 				if strings.Contains(block.Text, imageMarker) {
-					if repl, ok := recycleImageResult(messages, i, block.Text); ok {
-						cow.set(result, i, j, repl)
-						freed += (original - len(repl)) / 4
+					if allowImageRecycle {
+						if repl, ok := recycleImageResult(messages, i, block.Text); ok {
+							cow.set(result, i, j, repl)
+							freed += message.EstimateTextTokens(block.Text, message.CharsPerToken) - message.EstimateTextTokens(repl, message.CharsPerToken)
+						}
 					}
 					continue
 				}
-				text := headTail(block.Text, b.maxSize/2, b.maxSize/2,
-					fmt.Sprintf("\n\n[... %d 字符被截断 ...]\n\n", original-b.maxSize))
+				// 配置了 ArtifactDir 时落盘为独立文件并替换为结构化引用；落盘失败回退截断。
+				if b.artifactDir != "" {
+					if ref, err := spillToArtifact(b.artifactDir, block.ForToolUseID, block.Text); err == nil && len(ref) < original {
+						cow.set(result, i, j, ref)
+						freed += message.EstimateTextTokens(block.Text, message.CharsPerToken) - message.EstimateTextTokens(ref, message.CharsPerToken)
+						continue
+					}
+				}
+				// 将 mark 长度计入上限，确保截断后 len(text) <= b.maxSize，避免后续 L2 重复二次截断。
+				mark := fmt.Sprintf("\n\n[... %d 字符被截断 ...]\n\n", original-b.maxSize)
+				keep := b.maxSize - len(mark)
+				if keep < 200 {
+					keep = 200
+				}
+				text := headTail(block.Text, keep/2, keep-keep/2, mark)
 				cow.set(result, i, j, text)
-				freed += (original - len(text)) / 4
+				freed += message.EstimateTextTokens(block.Text, message.CharsPerToken) - message.EstimateTextTokens(text, message.CharsPerToken)
 			}
 		}
 	}
@@ -496,43 +529,53 @@ func (s *snipCompressor) apply(messages []message.Message, contextWindow int) ([
 // 对齐 Claude Code 的 applyToolResultBudget 默认阈值。
 const MaxToolResultChars = 50_000
 
-type microCompressor struct{}
+type microCompressor struct {
+	maxSize int
+}
 
-func (mc *microCompressor) apply(messages []message.Message, contextWindow int, stripThreshold float64) ([]message.Message, int) {
+func (mc *microCompressor) apply(messages []message.Message, contextWindow int, stripThreshold float64, allowImageRecycle bool) ([]message.Message, int) {
 	freed := 0
 	cow := cowText{}
 
 	result := make([]message.Message, len(messages))
 	copy(result, messages)
 
-	// Pass 1: 按大小裁剪过长的工具结果（对所有工具结果生效）。
-	// 对齐 Claude Code 的 applyToolResultBudget()。
-	// 图片豁免：内联图片结果（[IMAGE ...]）绝不能 head+tail 截断——截断会
-	// 产出损坏 base64，发给端点必 400 且会话永久卡死。走统一回收策略。
+	limit := mc.maxSize
+	if limit <= 0 {
+		limit = MaxToolResultChars
+	}
+
+	// Pass 1: 按大小裁剪过长的工具结果（尊重配置的 maxSize，避免在 L0 之后重复二次截断）。
+	// 图片豁免：内联图片结果（[IMAGE ...]）绝不能 head+tail 截断；缓存友好模式下未到压缩
+	// 边界时不改写历史图片。
 	for i, msg := range messages {
 		for j, block := range msg.Content {
-			if block.Type == "tool_result" && len(block.Text) > MaxToolResultChars {
+			if block.Type == "tool_result" && len(block.Text) > limit {
 				original := len(block.Text)
 				if strings.Contains(block.Text, imageMarker) {
-					if repl, ok := recycleImageResult(result, i, block.Text); ok {
-						cow.set(result, i, j, repl)
-						freed += (original - len(repl)) / 4
+					if allowImageRecycle {
+						if repl, ok := recycleImageResult(result, i, block.Text); ok {
+							cow.set(result, i, j, repl)
+							freed += message.EstimateTextTokens(block.Text, message.CharsPerToken) - message.EstimateTextTokens(repl, message.CharsPerToken)
+						}
 					}
 					continue
 				}
-				// 保留头尾各 10KB，中间用截断标记替换。
-				text := headTail(block.Text, 10_000, 10_000,
-					fmt.Sprintf("\n\n[... 中间 %d 字符已截断 ...]\n\n", original-20_000))
+				// 保留头尾各 10KB（或 limit 内预算），确保结果不大于 limit。
+				keep := min(20_000, limit-64)
+				if keep < 200 {
+					keep = 200
+				}
+				text := headTail(block.Text, keep/2, keep-keep/2,
+					fmt.Sprintf("\n\n[... 中间 %d 字符已截断 ...]\n\n", original-keep))
 				cow.set(result, i, j, text)
-				freed += (original - len(text)) / 4
+				freed += message.EstimateTextTokens(block.Text, message.CharsPerToken) - message.EstimateTextTokens(text, message.CharsPerToken)
 			}
 		}
 	}
 
-	// Pass 2: 移除已被助手处理过的工具结果内容。
-	// 仅在上下文压力达到阈值时执行（threshold<=0 表示禁用剥离）；
-	// 无压力时保留完整工具结果，模型跨轮仍能引用先前读到的内容。
-	if stripThreshold <= 0 || estimateMessagesTokens(messages) < int(float64(contextWindow)*stripThreshold) {
+	// Pass 2: 移除已被助手处理过的工具结果内容（按 Pass 1 处理后的 result 评估压力）。
+	if stripThreshold <= 0 || estimateMessagesTokens(result) < int(float64(contextWindow)*stripThreshold) {
 		return result, freed
 	}
 
@@ -714,8 +757,9 @@ func truncateRunes(s string, n int) string {
 }
 
 func (c *collapseCompressor) drain(messages []message.Message) ([]message.Message, int) {
-	// 激进折叠：折叠除最后 2 条消息外的所有内容。
-	return c.apply(messages, 0)
+	// 激进折叠（413 溢出恢复）：真正收敛到仅保留最后 2 条消息。
+	aggressive := &collapseCompressor{tailBudgetRatio: -1, protectTail: 2}
+	return aggressive.apply(messages, 0)
 }
 
 // --- Layer 4: Auto ---
@@ -723,6 +767,25 @@ func (c *collapseCompressor) drain(messages []message.Message) ([]message.Messag
 type autoCompressor struct {
 	summarizer Summarizer
 	threshold  float64
+	promptFile string
+}
+
+// trimConversationByTokens 按估算 token 上限裁剪摘要输入（对中英文均准确，防 CJK 3字节/字溢出）。
+func trimConversationByTokens(text string, maxTokens int) string {
+	if maxTokens <= 0 {
+		return text
+	}
+	est := message.EstimateTextTokens(text, message.CharsPerToken)
+	if est <= maxTokens {
+		return text
+	}
+	// 按当前文本的字节/token 实测密度反推安全字节预算。
+	ratio := float64(len(text)) / float64(est)
+	budgetBytes := int(float64(maxTokens) * ratio * 0.9)
+	if budgetBytes < 1024 {
+		budgetBytes = 1024
+	}
+	return headTail(text, budgetBytes/5, budgetBytes-budgetBytes/5, "\n[... 中间的对话已省略 ...]\n")
 }
 
 func (a *autoCompressor) apply(ctx context.Context, messages []message.Message, contextWindow int) ([]message.Message, error) {
@@ -735,26 +798,24 @@ func (a *autoCompressor) apply(ctx context.Context, messages []message.Message, 
 	// 内联 base64（150KB+/张）会撑爆摘要输入、截断尾部还会产出损坏数据。
 	conversationText := buildConversationText(messages)
 
-	// 对话本身对摘要调用来说太长时，保留开头（原始任务）与结尾（最近进展），
-	// 截断中间。
-	maxChars := contextWindow * 3 // 粗略估算：1 token ≈ 4 字符，使用窗口的 3/4
-	if maxChars > 0 && len(conversationText) > maxChars {
-		conversationText = headTail(conversationText, maxChars/5, maxChars-maxChars/5, "\n[... 中间的对话已省略 ...]\n")
+	// 按 token 预算（窗口 65%，为摘要模板与 8k 输出留足余量）裁剪输入，避免 CJK 文本溢出。
+	if contextWindow > 0 {
+		maxInputTokens := int(float64(contextWindow) * 0.65)
+		conversationText = trimConversationByTokens(conversationText, maxInputTokens)
 	}
 
-	// 提示词要求显式的未完成清单：摘要的读者是一个只拿得到摘要的模型，
-	// 「做到哪了/还差什么」是它恢复工作最需要的信息；不写明就会把过程性
-	// 叙述误读成已完成，压缩后输出错误内容或提前收轮。
-	prompt := "Summarize the following conversation for an AI agent that will continue the work with ONLY this summary as prior context. " +
-		"Preserve: the user's original task and requirements, key decisions, file paths, code changes, " +
-		"what was executed via tools and how it turned out, open problems, " +
-		"and an explicit list of UNFINISHED work / next steps at the end. " +
-		"Do not present in-progress work as completed. Be concise.\n\n" +
-		conversationText
+	// 使用 prompt.go 的 9 段结构化摘要模板（含自定义 promptFile 覆盖），
+	// 返回后经 FormatCompactSummary 剥离 <analysis> 草稿、保留结构化摘要。
+	compactInstruction := GetCompactPrompt("", CompactModeBase, a.promptFile)
+	prompt := compactInstruction + "\n\n---\n对话记录：\n\n" + conversationText
 
-	summaryText, err := a.summarizer(ctx, prompt)
+	rawSummary, err := a.summarizer(ctx, prompt)
 	if err != nil {
 		return messages, fmt.Errorf("自动压缩失败: %w", err)
+	}
+	summaryText := FormatCompactSummary(rawSummary)
+	if strings.TrimSpace(summaryText) == "" {
+		summaryText = strings.TrimSpace(rawSummary)
 	}
 
 	// 保留最后 2 条消息以维持上下文连续性；切点按 API 轮次对齐。

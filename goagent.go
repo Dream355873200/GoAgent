@@ -1317,10 +1317,15 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 	// 各自回退嵌入默认值——提示词组可只覆盖其中几段。
 	promptDir := effectivePromptDir(cfg, sessionID)
 	compCfg := compaction.Config{
-		AutoCompactThreshold: cfg.compaction.AutoCompactThreshold,
-		MaxResultSize:        cfg.compaction.MaxResultSize,
-		TailBudgetRatio:      cfg.compaction.TailBudgetRatio,
-		PostCompact:          cfg.postCompact,
+		AutoCompactThreshold:   cfg.compaction.AutoCompactThreshold,
+		MaxResultSize:          cfg.compaction.MaxResultSize,
+		TailBudgetRatio:        cfg.compaction.TailBudgetRatio,
+		ArtifactDir:            cfg.compaction.ArtifactDir,
+		DisableCachePreserving: cfg.compaction.DisableCachePreserving,
+		PostCompact:            cfg.postCompact,
+	}
+	if compCfg.ArtifactDir == "-" {
+		compCfg.ArtifactDir = ""
 	}
 	if promptDir != "" {
 		compCfg.PromptFile = filepath.Join(promptDir, prompts.Compact)

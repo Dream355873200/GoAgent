@@ -29,10 +29,10 @@ type Message struct {
 	UID string `json:"uid,omitempty"`
 
 	// 压缩和循环系统内部使用的元数据。
-	TokenEstimate     int  `json:"-"` // 估算的 token 数，由循环设置
-	Compacted         bool `json:"-"` // 此消息是否已被压缩
+	TokenEstimate     int  `json:"-"`                 // 估算的 token 数，由循环设置
+	Compacted         bool `json:"-"`                 // 此消息是否已被压缩
 	IsMeta            bool `json:"is_meta,omitempty"` // 元消息（恢复提示等）：持久化保留（模型上下文），展示层回放必须过滤
-	IsCompactBoundary bool `json:"-"` // 标记 prompt cache 的压缩边界
+	IsCompactBoundary bool `json:"-"`                 // 标记 prompt cache 的压缩边界
 
 	// IsCompactSummary 标记压缩摘要。agent 循环把自动摘要作为摘要记录追加进
 	// 对话记录（它同时是元消息，展示层回放不显示）；compaction.Project 据此
@@ -69,6 +69,9 @@ type ContentBlock struct {
 	// Signature 是 thinking 块的签名。Anthropic 要求回传 thinking 块时附带
 	// 原始签名，缺失会被 API 拒绝。redacted_thinking 块的密文存放在 Data。
 	Signature string `json:"signature,omitempty"`
+
+	// CacheTTL 可选块级 Prompt Cache 标记（仅模型视图生效不落盘："ephemeral" / "5m" / "1h"）。
+	CacheTTL string `json:"-"`
 }
 
 // NewUID 生成一个随机的消息 UID。

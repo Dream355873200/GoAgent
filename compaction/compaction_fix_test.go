@@ -2,6 +2,7 @@ package compaction
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -110,5 +111,57 @@ func TestFix_AutoSummaryWiredFromProvider(t *testing.T) {
 	}
 	if err := message.ValidatePairing(out); err != nil {
 		t.Fatalf("摘要后配对非法: %v", err)
+	}
+}
+
+// 验证 Milestone 1：L0+L2 不二次截断、缓存友好模式日常轮次不改写早期历史、ArtifactDir 真实落盘与 FormatCompactSummary 剥离未闭合 <analysis>。
+func TestM1_CachePreservingSpilloverAndNoDoubleTruncate(t *testing.T) {
+	// 1. L0 + L2 联跑不二次截断
+	big := strings.Repeat("A", 60_000)
+	msgs := []message.Message{
+		message.NewUserMessage("u1"),
+		assistantCalls("c1"),
+		message.NewToolResultMessage("c1", big, false),
+		message.NewAssistantMessage("ack"),
+	}
+	mNoSpill := NewManager(Config{MaxResultSize: 50_000, Layers: []Layer{LayerBudget, LayerMicro}})
+	out, _ := mNoSpill.Apply(context.Background(), msgs, 200_000)
+	gotLen := len(out[2].Content[0].Text)
+	if gotLen > 50_000 || gotLen < 40_000 {
+		t.Fatalf("L0 截断结果应落在 (40000, 50000] 不被 L2 二次砍到 20KB, got=%d", gotLen)
+	}
+
+	// 2. 缓存友好模式：处于 50%-80% 区间且启用 L4 时，L2 Pass 2 不改写早期已消费工具结果
+	mid := strings.Repeat("hello world ", 2500) // ~7500 tokens，高于 50%(5000) 低于 80%(8000)
+	midMsgs := []message.Message{
+		message.NewUserMessage("u1"),
+		assistantCalls("c1"),
+		message.NewToolResultMessage("c1", mid, false),
+		message.NewAssistantMessage("seen"),
+		message.NewUserMessage("next"),
+	}
+	mCache := NewManager(Config{AutoCompactThreshold: 0.8, MicroStripThreshold: 0.5})
+	mCache.SetProvider(&summaryProvider{})
+	outCache, _ := mCache.Apply(context.Background(), midMsgs, 12_000)
+	if outCache[2].Content[0].Text != mid {
+		t.Fatal("缓存友好模式下未达压缩阈值不应改写早期 tool_result（避免击穿 KV Cache）")
+	}
+
+	// 3. ArtifactDir 落盘溢出
+	artDir := t.TempDir()
+	mSpill := NewManager(Config{MaxResultSize: 4000, ArtifactDir: artDir, Layers: []Layer{LayerBudget}})
+	outSpill, freed := mSpill.Apply(context.Background(), msgs, 200_000)
+	ref := outSpill[2].Content[0].Text
+	if freed <= 0 || !strings.Contains(ref, "超大工具结果已落盘") {
+		t.Fatalf("应落盘并返回结构化引用: freed=%d text=%q", freed, ref[:min(120, len(ref))])
+	}
+	entries, err := os.ReadDir(artDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ArtifactDir 应有 1 个落盘文件, got %d err=%v", len(entries), err)
+	}
+
+	// 4. FormatCompactSummary 剥离未闭合的 <analysis>
+	if s := FormatCompactSummary("<analysis>draft only without close"); s != "" {
+		t.Fatalf("未闭合 <analysis> 不应泄漏, got %q", s)
 	}
 }

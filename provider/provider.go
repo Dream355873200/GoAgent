@@ -52,6 +52,8 @@ type SystemBlock struct {
 type CacheControl struct {
 	// Type 是缓存类型。目前只支持 "ephemeral"。
 	Type string `json:"type"`
+	// TTL 可选缓存生存时间（Anthropic 支持 "5m" 或 "1h"；空为服务端默认 5m）。
+	TTL string `json:"ttl,omitempty"`
 }
 
 // ThinkingConfig 是 Extended Thinking 的请求参数。

@@ -371,6 +371,14 @@ type CompactionConfig struct {
 	// 0 = 10% of the window; negative = legacy fixed-count tail (collapse keeps
 	// the last 6 messages, snip the last 4). See compaction.Config.TailBudgetRatio.
 	TailBudgetRatio float64
+
+	// ArtifactDir 超大工具结果落盘目录。空时在有真实会话且可写工作目录时按
+	// <stateDir>/artifacts/<sessionID> 启用（设为 "-" 可显式关闭落盘、仅截断）。
+	ArtifactDir string
+
+	// DisableCachePreserving 关闭缓存友好压缩（默认 false = 开启：日常轮次不改写
+	// 早期历史消息，保持 KV Prefix Cache 命中）。
+	DisableCachePreserving bool
 }
 
 // Approver is the interface for handling user permission prompts.

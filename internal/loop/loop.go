@@ -696,16 +696,17 @@ mainLoop:
 			// 以下每条路径（换后备、压缩后重试、中断、报错）都结束了这次请求。
 			l.llmFailed(ctx, llmInfo, err)
 
-			// 处理过载 → 后备。
-			var overloadErr *provider.OverloadError
-			if errors.As(err, &overloadErr) && l.cfg.Fallback != nil && !state.usingFallback {
-				activeProvider = l.cfg.Fallback
-				state.usingFallback = true
-				l.logWarn("主模型过载，切换到后备模型 %s · turn=%d",
-					activeProvider.Capabilities().ModelID, state.turnCount+1)
-				out <- Event{Type: EvtProgress, Text: "主模型过载，切换到后备模型"}
-				continue
-			}
+				// 处理过载 → 后备。切换后按后备模型能力重建 toolDefs（如 CacheControl 差异）。
+				var overloadErr *provider.OverloadError
+				if errors.As(err, &overloadErr) && l.cfg.Fallback != nil && !state.usingFallback {
+					activeProvider = l.cfg.Fallback
+					state.usingFallback = true
+					toolDefs = buildToolDefs(l.cfg.Tools, activeProvider.Capabilities())
+					l.logWarn("主模型过载，切换到后备模型 %s · turn=%d",
+						activeProvider.Capabilities().ModelID, state.turnCount+1)
+					out <- Event{Type: EvtProgress, Text: "主模型过载，切换到后备模型"}
+					continue
+				}
 			// 处理 prompt 过长 → 响应式压缩。
 			if l.tryReactiveCompact(ctx, state, err, contextWindow) {
 				continue
@@ -1239,7 +1240,8 @@ func (l *Loop) recordUsage(ctx context.Context, state *loopState, p provider.Pro
 		state.lastInputTokens = n
 	}
 	if l.cfg.Budget != nil {
-		l.cfg.Budget.RecordUsage(state.turnCount, u.InputTokens, u.OutputTokens)
+		// 预算按全量上下文输入（含缓存读写）计账，避免开启 Prompt Caching 后预算失真。
+		l.cfg.Budget.RecordUsage(state.turnCount, u.ContextTokens(), u.OutputTokens)
 	}
 	if l.cfg.Observer != nil {
 		model := p.Capabilities().ModelID

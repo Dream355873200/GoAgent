@@ -413,18 +413,54 @@ func thinkingBudget(req *provider.Request) int64 {
 	return 0
 }
 
-// convertMessages 将内部 message.Message 列表转为 SDK MessageParam 列表。
+// cacheControlParam 将 provider.CacheControl 转为 SDK CacheControlEphemeralParam（支持 5m/1h TTL）。
+func cacheControlParam(cc *provider.CacheControl) anthropic.CacheControlEphemeralParam {
+	p := anthropic.NewCacheControlEphemeralParam()
+	if cc != nil && cc.TTL != "" {
+		p.TTL = anthropic.CacheControlEphemeralTTL(cc.TTL)
+	}
+	return p
+}
+
+// attachBlockCache 为支持 cache_control 的内容块挂载缓存断点。
+func attachBlockCache(block *anthropic.ContentBlockParamUnion, cc anthropic.CacheControlEphemeralParam) bool {
+	switch {
+	case block.OfText != nil:
+		block.OfText.CacheControl = cc
+		return true
+	case block.OfToolResult != nil:
+		block.OfToolResult.CacheControl = cc
+		return true
+	case block.OfToolUse != nil:
+		block.OfToolUse.CacheControl = cc
+		return true
+	case block.OfImage != nil:
+		block.OfImage.CacheControl = cc
+		return true
+	case block.OfDocument != nil:
+		block.OfDocument.CacheControl = cc
+		return true
+	}
+	return false
+}
+
+// convertMessages 将内部 message.Message 列表转为 SDK MessageParam 列表，
+// 并在末尾稳定历史块上自动设置 Prompt Caching 断点（System + Tools + History 三级缓存）。
 func convertMessages(msgs []message.Message) []anthropic.MessageParam {
 	var result []anthropic.MessageParam
+	hasExplicitCache := false
 	for _, msg := range msgs {
 		var blocks []anthropic.ContentBlockParamUnion
 		for _, cb := range msg.Content {
+			var block anthropic.ContentBlockParamUnion
+			var ok bool
 			switch cb.Type {
 			case "text":
 				// 伪标签兜底：历史消息里已落盘的泄漏残留（含用户把带泄漏的
 				// 回复贴回对话的再污染路径）不回放，与 openai 通道口径一致。
 				if text := message.StripThinkTags(cb.Text); text != "" {
-					blocks = append(blocks, anthropic.NewTextBlock(text))
+					block = anthropic.NewTextBlock(text)
+					ok = true
 				}
 
 			case "tool_use":
@@ -436,30 +472,48 @@ func convertMessages(msgs []message.Message) []anthropic.MessageParam {
 				if input == nil {
 					input = map[string]any{}
 				}
-				blocks = append(blocks, anthropic.NewToolUseBlock(cb.ToolUseID, input, cb.ToolName))
+				block = anthropic.NewToolUseBlock(cb.ToolUseID, input, cb.ToolName)
+				ok = true
 
 			case "tool_result":
-				blocks = append(blocks, toolResultBlock(cb))
+				block = toolResultBlock(cb)
+				ok = true
 
 			case "thinking":
 				// API 校验签名：无签名的块（旧历史、其他 provider 产生）回传必被拒，只能丢弃。
 				if cb.Signature != "" {
-					blocks = append(blocks, anthropic.NewThinkingBlock(cb.Signature, cb.Thinking))
+					block = anthropic.NewThinkingBlock(cb.Signature, cb.Thinking)
+					ok = true
 				}
 
 			case "redacted_thinking":
 				if cb.Data != "" {
-					blocks = append(blocks, anthropic.NewRedactedThinkingBlock(cb.Data))
+					block = anthropic.NewRedactedThinkingBlock(cb.Data)
+					ok = true
 				}
 
 			case "image":
 				if cb.Data != "" && cb.MediaType != "" {
-					blocks = append(blocks, anthropic.NewImageBlock(anthropic.Base64ImageSourceParam{
+					block = anthropic.NewImageBlock(anthropic.Base64ImageSourceParam{
 						Data:      cb.Data,
 						MediaType: anthropic.Base64ImageSourceMediaType(cb.MediaType),
-					}))
+					})
+					ok = true
 				}
 			}
+			if !ok {
+				continue
+			}
+			if cb.CacheTTL != "" {
+				cc := anthropic.NewCacheControlEphemeralParam()
+				if cb.CacheTTL == "5m" || cb.CacheTTL == "1h" {
+					cc.TTL = anthropic.CacheControlEphemeralTTL(cb.CacheTTL)
+				}
+				if attachBlockCache(&block, cc) {
+					hasExplicitCache = true
+				}
+			}
+			blocks = append(blocks, block)
 		}
 
 		if len(blocks) == 0 {
@@ -472,10 +526,23 @@ func convertMessages(msgs []message.Message) []anthropic.MessageParam {
 			Content: blocks,
 		})
 	}
+	// 自动历史缓存断点：若调用方未显式在消息块上标 CacheTTL，为多轮对话的最后一个可缓存
+	// 消息块挂载 ephemeral 断点，让整段历史前缀命中 KV Cache。
+	if !hasExplicitCache && len(result) > 0 {
+		cc := anthropic.NewCacheControlEphemeralParam()
+	outer:
+		for i := len(result) - 1; i >= 0; i-- {
+			for j := len(result[i].Content) - 1; j >= 0; j-- {
+				if attachBlockCache(&result[i].Content[j], cc) {
+					break outer
+				}
+			}
+		}
+	}
 	return result
 }
 
-// convertSystemBlocks 转换多段 system prompt（带 cache_control）。
+// convertSystemBlocks 转换多段 system prompt（带 cache_control 与 TTL）。
 func convertSystemBlocks(blocks []provider.SystemBlock) []anthropic.TextBlockParam {
 	var result []anthropic.TextBlockParam
 	for _, b := range blocks {
@@ -483,7 +550,7 @@ func convertSystemBlocks(blocks []provider.SystemBlock) []anthropic.TextBlockPar
 			Text: b.Text,
 		}
 		if b.CacheControl != nil {
-			tb.CacheControl = anthropic.NewCacheControlEphemeralParam()
+			tb.CacheControl = cacheControlParam(b.CacheControl)
 		}
 		result = append(result, tb)
 	}
@@ -503,7 +570,7 @@ func convertToolDefs(tools []provider.ToolDefinition) []anthropic.ToolUnionParam
 			InputSchema: schema,
 		}
 		if t.CacheControl != nil {
-			tp.CacheControl = anthropic.NewCacheControlEphemeralParam()
+			tp.CacheControl = cacheControlParam(t.CacheControl)
 		}
 
 		result = append(result, anthropic.ToolUnionParam{OfTool: &tp})

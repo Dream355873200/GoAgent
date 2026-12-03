@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strings"
 
 	"github.com/Dream355873200/GoAgent/prompts"
 )
@@ -315,39 +316,25 @@ func GetSystemCompactPrompt() string {
 	return "你是一个有用的 AI 助手，负责摘要对话内容。"
 }
 
+var (
+	reAnalysisBlock = regexp.MustCompile(`(?s)<analysis>.*?</analysis>`)
+	reSummaryBlock  = regexp.MustCompile(`(?s)<summary>(.*?)</summary>`)
+	reMultiNewline  = regexp.MustCompile(`\n\n+`)
+)
+
 // FormatCompactSummary 格式化 LLM 返回的摘要。
-// 去掉 <analysis> 标签，将 <summary> 标签替换为可读的章节标题。
+// 去掉 <analysis> 标签（含输出截断导致的未闭合 <analysis>），将 <summary> 标签替换为可读的章节标题。
 func FormatCompactSummary(raw string) string {
-	formatted := raw
-
-	// 去掉 analysis 部分（它是起草时的草稿）。
-	formatted = stripXMLSection(formatted, "analysis")
-
-	// 提取并格式化 summary 部分。
-	formatted = formatXMLSection(formatted, "summary", "Summary:\n")
-
-	// 清理多余的空行。
-	formatted = compressWhitespace(formatted)
-
+	formatted := reAnalysisBlock.ReplaceAllString(raw, "")
+	if idx := strings.Index(formatted, "<analysis>"); idx >= 0 {
+		// 摘要因 MaxTokens 截断导致 <analysis> 未闭合：保留其前有效部分，避免草稿泄漏。
+		if sumIdx := strings.Index(formatted[idx:], "<summary>"); sumIdx >= 0 {
+			formatted = formatted[:idx] + formatted[idx+sumIdx:]
+		} else {
+			formatted = formatted[:idx]
+		}
+	}
+	formatted = reSummaryBlock.ReplaceAllString(formatted, "Summary:\n$1")
+	formatted = strings.TrimSpace(reMultiNewline.ReplaceAllString(formatted, "\n\n"))
 	return formatted
-}
-
-// stripXMLSection 移除指定名称的 XML 标签及其内容。
-func stripXMLSection(s, tagName string) string {
-	pattern := fmt.Sprintf(`<%s>[\s\S]*?</%s>`, tagName, tagName)
-	re := regexp.MustCompile(pattern)
-	return re.ReplaceAllString(s, "")
-}
-
-// formatXMLSection 将指定名称的 XML 标签替换为格式化文本。
-func formatXMLSection(s, tagName, prefix string) string {
-	pattern := fmt.Sprintf(`<%s>([\s\S]*?)</%s>`, tagName, tagName)
-	re := regexp.MustCompile(pattern)
-	return re.ReplaceAllString(s, prefix+"$1")
-}
-
-// compressWhitespace 将多个连续空行压缩为单个。
-func compressWhitespace(s string) string {
-	re := regexp.MustCompile(`\n\n+`)
-	return re.ReplaceAllString(s, "\n\n")
 }
