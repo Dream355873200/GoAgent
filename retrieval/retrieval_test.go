@@ -5,10 +5,15 @@ package retrieval_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Dream355873200/GoAgent/retrieval"
@@ -253,5 +258,150 @@ func TestIndexPipeline(t *testing.T) {
 		if d.Source() != src {
 			t.Errorf("块的 source 应指原文件 %s, got %q", src, d.Source())
 		}
+	}
+}
+
+// Milestone 5 回归：MergeRRF 去重融合、BM25Retriever 中英文检索、MarkdownChunkTransformer 代码块保护、OpenAIEmbedder 批处理。
+func TestM5_RRFBM25MarkdownAndOpenAIEmbedder(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) BM25Retriever：中英文混合语料检索
+	bm25 := retrieval.NewBM25Retriever()
+	if err := bm25.Store(ctx, []retrieval.Document{
+		{Content: "GoAgent 支持 Anthropic Prompt Caching 缓存断点优化", Metadata: map[string]any{"id": "d1"}},
+		{Content: "SQLite 持久化会话支持分支 Fork 与回溯 Rewind", Metadata: map[string]any{"id": "d2"}},
+		{Content: "今天天气不错，适合出门散步", Metadata: map[string]any{"id": "d3"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zhHits, err := bm25.Retrieve(ctx, "持久化会话 回溯", 2)
+	if err != nil || len(zhHits) == 0 || zhHits[0].Metadata["id"] != "d2" {
+		t.Fatalf("BM25 中文检索结果异常: err=%v hits=%+v", err, zhHits)
+	}
+	enHits, err := bm25.Retrieve(ctx, "prompt caching", 2)
+	if err != nil || len(enHits) == 0 || enHits[0].Metadata["id"] != "d1" {
+		t.Fatalf("BM25 英文检索结果异常: err=%v hits=%+v", err, enHits)
+	}
+
+	// 2) MergeRRF：相同文档在两路都命中时去重并累加倒数排名分
+	r1 := retrieval.NewMemoryRetriever(
+		retrieval.Document{Content: "shared doc", Metadata: map[string]any{"id": "shared"}},
+		retrieval.Document{Content: "only in r1", Metadata: map[string]any{"id": "r1-only"}},
+	)
+	r2 := retrieval.NewMemoryRetriever(
+		retrieval.Document{Content: "only in r2", Metadata: map[string]any{"id": "r2-only"}},
+		retrieval.Document{Content: "shared doc", Metadata: map[string]any{"id": "shared"}},
+	)
+	fusion := &retrieval.FusionRetriever{
+		Children: []retrieval.Retriever{r1, r2},
+		Merge:    retrieval.MergeRRF(60),
+	}
+	fused, err := fusion.Retrieve(ctx, "shared only doc", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fused) != 3 {
+		t.Fatalf("MergeRRF 应去重得到 3 篇文档，got %d: %+v", len(fused), fused)
+	}
+	if fused[0].Metadata["id"] != "shared" {
+		t.Fatalf("两路共同命中的文档应排第一，got %+v", fused[0])
+	}
+
+	// 3) MarkdownChunkTransformer：ATX 标题层级、围栏代码块不被劈断、标题元数据保留
+	md := strings.Join([]string{
+		"# 总览",
+		"简介段落。",
+		"",
+		"## 安装",
+		"下面是示例代码：",
+		"",
+		"```go",
+		"package main",
+		"// # 注释里的井号不能当作标题",
+		"func main() {",
+		"\tprintln(\"hello world from fenced code block\")",
+		"}",
+		"```",
+		"",
+		"## 用法",
+		"普通使用说明。",
+	}, "\n")
+	chunks, err := (retrieval.MarkdownChunkTransformer{MaxSize: 80, Overlap: 10}).Transform(ctx, []retrieval.Document{
+		{Content: md, Metadata: map[string]any{"source": "README.md"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(chunks) < 3 {
+		t.Fatalf("Markdown 分块数过少: %d", len(chunks))
+	}
+	var sawCodeIntact, sawInstallHeaders bool
+	for _, ch := range chunks {
+		if strings.Contains(ch.Content, "```go") {
+			if !strings.Contains(ch.Content, "println(\"hello world from fenced code block\")") || !strings.HasSuffix(strings.TrimSpace(ch.Content), "```") {
+				t.Fatalf("围栏代码块被错误劈断: %q", ch.Content)
+			}
+			sawCodeIntact = true
+			if hdrs, ok := ch.Metadata["headers"].([]string); ok && reflect.DeepEqual(hdrs, []string{"总览", "安装"}) {
+				sawInstallHeaders = true
+			}
+		}
+	}
+	if !sawCodeIntact || !sawInstallHeaders {
+		t.Fatalf("Markdown 分块未满足代码块完整(%v)与标题路径元数据(%v): %+v", sawCodeIntact, sawInstallHeaders, chunks)
+	}
+
+	// 4) OpenAIEmbedder：批处理、Dimensions、Authorization 头与乱序 index 还原
+	var reqCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		if r.URL.Path != "/v1/embeddings" {
+			t.Errorf("意外路径: %s", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			Model      string   `json:"model"`
+			Input      []string `json:"input"`
+			Dimensions int      `json:"dimensions"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.Dimensions != 4 {
+			t.Errorf("期望 dimensions=4, got %d", req.Dimensions)
+		}
+		// 故意倒序返回 index，验证客户端按 index 对齐
+		data := make([]map[string]any, 0, len(req.Input))
+		for i := len(req.Input) - 1; i >= 0; i-- {
+			data = append(data, map[string]any{
+				"index":     i,
+				"embedding": []float32{float32(len(req.Input[i])), float32(i), 0, 1},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer srv.Close()
+
+	emb := retrieval.NewOpenAIEmbedder(retrieval.OpenAIEmbedderConfig{
+		APIKey:     "test-key",
+		BaseURL:    srv.URL + "/v1",
+		Model:      "text-embedding-3-small",
+		Dimensions: 4,
+		BatchSize:  2,
+		HTTPClient: srv.Client(),
+	})
+	vecs, err := emb.EmbedStrings(ctx, []string{"a", "bb", "ccc", "dddd", "eeeee"})
+	if err != nil {
+		t.Fatalf("OpenAIEmbedder 失败: %v", err)
+	}
+	if reqCount.Load() != 3 {
+		t.Fatalf("5 条文本 BatchSize=2 应发 3 批请求，实际 %d", reqCount.Load())
+	}
+	if len(vecs) != 5 || vecs[0][0] != 1 || vecs[4][0] != 5 {
+		t.Fatalf("向量顺序或内容异常: %+v", vecs)
 	}
 }

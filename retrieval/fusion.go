@@ -2,7 +2,10 @@ package retrieval
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"sort"
 	"sync"
 )
 
@@ -79,4 +82,83 @@ func MergeInterleaveByScore(_ string, results [][]Document, topK int) []Document
 			return merged
 		}
 	}
+}
+
+// MergeRRF 返回基于倒数排名融合（Reciprocal Rank Fusion）的多路合并策略。
+// 对每路结果按分数降序排名后，累加 score += 1 / (k + rank)（rank 从 1 起）；
+// 相同文档按去重键合并（优先级：Metadata["id"] → source:chunk_index → 内容哈希），
+// 最终按 RRF 总分降序截断至 topK。k <= 0 时取经典默认值 60。
+func MergeRRF(k float64) func(query string, results [][]Document, topK int) []Document {
+	if k <= 0 {
+		k = 60
+	}
+	return func(_ string, results [][]Document, topK int) []Document {
+		type entry struct {
+			doc   Document
+			score float64
+			order int
+		}
+		byKey := make(map[string]*entry)
+		seq := 0
+		for _, list := range results {
+			ranked := make([]Document, len(list))
+			copy(ranked, list)
+			SortByScore(ranked)
+			seenInList := make(map[string]bool, len(ranked))
+			rank := 0
+			for _, doc := range ranked {
+				key := documentDedupKey(doc)
+				if seenInList[key] {
+					continue
+				}
+				seenInList[key] = true
+				rank++
+				rrf := 1.0 / (k + float64(rank))
+				if existing, ok := byKey[key]; ok {
+					existing.score += rrf
+				} else {
+					byKey[key] = &entry{doc: doc, score: rrf, order: seq}
+					seq++
+				}
+			}
+		}
+
+		items := make([]*entry, 0, len(byKey))
+		for _, e := range byKey {
+			items = append(items, e)
+		}
+		sort.SliceStable(items, func(i, j int) bool {
+			if items[i].score != items[j].score {
+				return items[i].score > items[j].score
+			}
+			return items[i].order < items[j].order
+		})
+
+		limit := len(items)
+		if topK > 0 && topK < limit {
+			limit = topK
+		}
+		out := make([]Document, limit)
+		for i := 0; i < limit; i++ {
+			out[i] = items[i].doc.WithScore(items[i].score)
+		}
+		return out
+	}
+}
+
+func documentDedupKey(doc Document) string {
+	if doc.Metadata != nil {
+		if id, ok := doc.Metadata["id"]; ok && id != nil {
+			if s := fmt.Sprint(id); s != "" {
+				return "id:" + s
+			}
+		}
+		if src := doc.Source(); src != "" {
+			if idx, ok := doc.Metadata["chunk_index"]; ok && idx != nil {
+				return fmt.Sprintf("src:%s#%v", src, idx)
+			}
+		}
+	}
+	sum := sha256.Sum256([]byte(doc.Content))
+	return "sha256:" + hex.EncodeToString(sum[:16])
 }
