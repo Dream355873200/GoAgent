@@ -18,12 +18,14 @@ class GoAgentClient {
     baseUrl;
     token;
     fetchImpl;
+    onParseError;
     constructor(
     /** 引擎地址（如 http://127.0.0.1:8420）。 */
     baseUrl, opts = {}) {
         this.baseUrl = baseUrl;
         this.token = opts.token;
         this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+        this.onParseError = opts.onParseError;
     }
     // ---------- 对话（SSE 流式） ----------
     /**
@@ -47,7 +49,7 @@ class GoAgentClient {
             throw new GoAgentError(await res.text().catch(() => res.statusText), res.status);
         }
         if (!req.autoResume) {
-            yield* parseSSE(res.body);
+            yield* parseSSE(res.body, this.onParseError);
             return;
         }
         const { retries = 5, delayMs = 1000 } = req.autoResume === true ? {} : req.autoResume;
@@ -56,7 +58,7 @@ class GoAgentClient {
         let body = res.body;
         for (let attempt = 0;;) {
             try {
-                for await (const frame of parseSSE(body)) {
+                for await (const frame of parseSSE(body, this.onParseError)) {
                     if (frame.session_id)
                         sessionId = frame.session_id;
                     if (frame.session_seq)
@@ -94,7 +96,7 @@ class GoAgentClient {
      * 续传位置早于服务端缓冲时首帧为 resync。非 follow 模式下会话空闲后以 metadata 结束。
      */
     async *resume(sessionId, opts = {}) {
-        yield* parseSSE(await this.openStream(sessionId, opts));
+        yield* parseSSE(await this.openStream(sessionId, opts), this.onParseError);
     }
     async openStream(sessionId, opts) {
         const q = new URLSearchParams();
@@ -227,6 +229,24 @@ class GoAgentClient {
     async setMode(mode, sessionId) {
         await this.post("/mode", { mode, session_id: sessionId });
     }
+    /** 获取当前思考强度档位与可选值列表。 */
+    async getThinking(sessionId) {
+        const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+        return this.get(`/thinking${q}`);
+    }
+    /** 运行时切换思考强度档位（自下一次 run 起生效）。 */
+    async setThinking(effort) {
+        return this.post("/thinking", { effort });
+    }
+    /** 获取当前模型 ID（传 sessionId 时优先返回该会话的模型覆盖）。 */
+    async getModel(sessionId) {
+        const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+        return this.get(`/model${q}`);
+    }
+    /** 运行时切换模型（Provider 实现 ModelSwitcher 时生效）。 */
+    async setModel(model) {
+        return this.post("/model", { model });
+    }
     // ---------- REST ----------
     async health() {
         return this.get("/health");
@@ -234,6 +254,10 @@ class GoAgentClient {
     /** 协议自描述（版本 / 帧类型表 / 端点表），客户端做兼容性校验用。 */
     async protocol() {
         return this.get("/protocol");
+    }
+    /** 获取 AG-UI 1.0 能力声明（GET /agui/capabilities）。 */
+    async aguiCapabilities() {
+        return this.get("/agui/capabilities");
     }
     async tools() {
         return this.get("/tools");
@@ -248,12 +272,30 @@ class GoAgentClient {
     async tasks(sessionId) {
         return this.get(sessionId ? `/tasks?session_id=${encodeURIComponent(sessionId)}` : "/tasks");
     }
+    async createTask(task, sessionId) {
+        const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+        return this.post(`/tasks${q}`, task);
+    }
     async task(taskId, sessionId) {
         const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
         return this.get(`/tasks/${encodeURIComponent(taskId)}${q}`);
     }
+    async updateTask(taskId, patch, sessionId) {
+        const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+        return this.put(`/tasks/${encodeURIComponent(taskId)}${q}`, patch);
+    }
+    async deleteTask(taskId, sessionId) {
+        const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+        await this.del(`/tasks/${encodeURIComponent(taskId)}${q}`);
+    }
     async plan() {
         return this.get("/plan");
+    }
+    async enterPlan() {
+        return this.post("/plan", {});
+    }
+    async exitPlan() {
+        return this.del("/plan");
     }
     async bgTasks() {
         return this.get("/bgtasks");
@@ -263,6 +305,9 @@ class GoAgentClient {
     }
     async usage() {
         return this.get("/usage");
+    }
+    async audit() {
+        return this.get("/audit");
     }
     // ---------- HTTP 底座 ----------
     headers(extra = {}) {
@@ -284,6 +329,27 @@ class GoAgentClient {
             throw new GoAgentError(await res.text().catch(() => res.statusText), res.status);
         return res.json();
     }
+    async put(path, body) {
+        const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+            method: "PUT",
+            headers: this.headers({ "Content-Type": "application/json" }),
+            body: JSON.stringify(body),
+        });
+        if (!res.ok)
+            throw new GoAgentError(await res.text().catch(() => res.statusText), res.status);
+        return res.json();
+    }
+    async del(path) {
+        const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+            method: "DELETE",
+            headers: this.headers(),
+        });
+        if (!res.ok)
+            throw new GoAgentError(await res.text().catch(() => res.statusText), res.status);
+        if (res.status === 204)
+            return undefined;
+        return res.json();
+    }
 }
 exports.GoAgentClient = GoAgentClient;
 /**
@@ -291,7 +357,7 @@ exports.GoAgentClient = GoAgentClient;
  * 与多行 data），容忍跨 chunk 分帧与 CRLF 行尾；注释行（: ping 心跳）与
  * id 行（续传端点）跳过。
  */
-async function* parseSSE(body) {
+async function* parseSSE(body, onParseError) {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -307,11 +373,12 @@ async function* parseSSE(body) {
                 buf = buf.slice(nl + 1);
                 if (!line.startsWith("data:"))
                     continue;
+                const payload = line.slice(5).trimStart();
                 try {
-                    yield JSON.parse(line.slice(5).trimStart());
+                    yield JSON.parse(payload);
                 }
-                catch {
-                    // 坏帧跳过（半截 JSON / 非协议行）
+                catch (err) {
+                    onParseError?.(payload, err);
                 }
             }
         }

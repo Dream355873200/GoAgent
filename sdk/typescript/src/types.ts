@@ -47,6 +47,8 @@ export interface Envelope {
   session_seq?: number;
   /** 一次会话运行的标识（run_start 与该运行的 metadata 携带）。 */
   run_id?: string;
+  /** 帧所属消息在会话记录中的 UID（与 /sessions/{id}/messages 中消息的 uid 一致）。 */
+  message_id?: string;
 
   /** 交互原语（ask_user / permission_request / plan_confirm）。 */
   request_id?: string;
@@ -106,12 +108,16 @@ export interface Envelope {
   agent_path?: string;
 }
 
-/** POST /chat 请求体。 */
+/** POST /chat 与 POST /queue 请求体。 */
 export interface ChatRequest {
   message: string;
   session_id?: string;
   /** 空闲唤醒：message 为空时取该会话排队车道的队头作为本轮输入。 */
   resume_queue?: boolean;
+  /** 非空时消息作为指示投给该运行中的子代理，不开新 run。 */
+  agent_id?: string;
+  /** 声明本次运行的前端工具（由客户端执行并经 POST /chat/tool-result 回传）。 */
+  tools?: Array<{ name: string; description?: string; parameters?: unknown }>;
 }
 
 /** GET /sessions 列表项。 */
@@ -156,8 +162,31 @@ export interface QueueItem {
 /** GET /protocol 响应。 */
 export interface Description {
   version: number;
+  /** 服务端提供的线协议剖面（如 ["v1", "agui-1.0"]）。 */
+  profiles?: string[];
   events: Array<{ name: string; description: string }>;
   endpoints: Array<{ method: string; path: string; description: string }>;
   /** 服务端登记了 schema 的自定义事件（App.RegisterEvent）。 */
   custom_events?: Array<{ name: string; schema?: Record<string, unknown> }>;
+}
+
+/** GET /thinking 响应。 */
+export interface ThinkingState {
+  effort: string;
+  values: string[];
+}
+
+/** POST /tasks 与 PUT /tasks/{id} 请求体。 */
+export interface TaskInput {
+  subject: string;
+  description?: string;
+  active_form?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface TaskPatch {
+  subject?: string;
+  description?: string;
+  active_form?: string;
+  status?: string;
 }

@@ -702,14 +702,18 @@ mainLoop:
 		if o, ok := l.cfg.Observer.(observer.LLMObserver); ok {
 			o.OnLLMStart(ctx, llmInfo)
 		}
+		llmCtx := ctx
+		if o, ok := l.cfg.Observer.(observer.LLMContextObserver); ok {
+			llmCtx = o.LLMContext(ctx, llmInfo)
+		}
 		llmStart := time.Now()
 
 		// ④ 调用 API（流式）。
 		state.turnUID = message.NewUID()
-		stream, err := activeProvider.Stream(ctx, req)
+		stream, err := activeProvider.Stream(llmCtx, req)
 		if err != nil {
 			var interrupted bool
-			stream, err, interrupted = l.retryRateLimit(ctx, activeProvider, req, err, state, out)
+			stream, err, interrupted = l.retryRateLimit(llmCtx, activeProvider, req, err, state, out)
 			if interrupted {
 				l.llmFailed(ctx, llmInfo, context.Cause(ctx))
 				return
@@ -763,18 +767,27 @@ mainLoop:
 		var turnUsage *provider.Usage
 		var completeMsg *message.Message
 		var results []executor.ToolResult
+		var ttft time.Duration
+		markFirstToken := func() {
+			if ttft == 0 {
+				ttft = time.Since(llmStart)
+			}
+		}
 
 		for ev := range stream {
 			switch ev.Type {
 			case provider.EventTextDelta:
+				markFirstToken()
 				assistantText += ev.Text
 				out <- Event{Type: EvtTextDelta, Text: ev.Text, MessageID: state.turnUID}
 
 			case provider.EventThinkingDelta:
+				markFirstToken()
 				thinkingText += ev.Thinking
 				out <- Event{Type: EvtThinking, Thinking: ev.Thinking, MessageID: state.turnUID}
 
 			case provider.EventToolUseStart:
+				markFirstToken()
 				if ev.ToolCall != nil {
 					l.startTool(ctx, state, streamingExec, *ev.ToolCall, out)
 					toolCalls = append(toolCalls, *ev.ToolCall)
@@ -886,14 +899,16 @@ mainLoop:
 		// 流消费完毕：LLM 调用级 observer 触发 OnLLMDone（本轮响应完整落地）。
 		if o, ok := l.cfg.Observer.(observer.LLMObserver); ok {
 			o.OnLLMDone(ctx, llmInfo, &observer.LLMResult{
-				Model:         caps.ModelID,
-				Turn:          state.turnCount + 1,
-				Duration:      time.Since(llmStart),
-				StopReason:    string(stopReason),
-				OutputTextLen: len(assistantText),
-				ThinkingLen:   len(thinkingText),
-				NumToolCalls:  len(toolCalls),
-				Usage:         turnUsage,
+				Model:            caps.ModelID,
+				Turn:             state.turnCount + 1,
+				Duration:         time.Since(llmStart),
+				TimeToFirstToken: ttft,
+				StopReason:       string(stopReason),
+				OutputText:       assistantText,
+				OutputTextLen:    len(assistantText),
+				ThinkingLen:      len(thinkingText),
+				NumToolCalls:     len(toolCalls),
+				Usage:            turnUsage,
 			})
 		}
 

@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -46,12 +47,20 @@ const (
 	AttrFinishReasons       = "gen_ai.response.finish_reasons"
 	AttrInputTokens         = "gen_ai.usage.input_tokens"
 	AttrOutputTokens        = "gen_ai.usage.output_tokens"
+	AttrReasoningTokens     = "gen_ai.usage.reasoning_tokens"
 	AttrCacheReadTokens     = "gen_ai.usage.cache_read.input_tokens"
 	AttrCacheCreationTokens = "gen_ai.usage.cache_creation.input_tokens"
+	AttrTokenType           = "gen_ai.token.type"
 	AttrToolName            = "gen_ai.tool.name"
 	AttrToolCallID          = "gen_ai.tool.call.id"
 	AttrToolType            = "gen_ai.tool.type"
 	AttrErrorType           = "error.type"
+
+	// 标准 GenAI 指标与事件名（OTel GenAI v1.37+）。
+	MetricTokenUsage        = "gen_ai.client.token.usage"
+	MetricOperationDuration = "gen_ai.client.operation.duration"
+	MetricTimeToFirstToken  = "gen_ai.client.time_to_first_token"
+	EventInferenceDetails   = "gen_ai.client.inference.operation.details"
 
 	AttrTurn       = "goagent.turn"
 	AttrTurns      = "goagent.turns"
@@ -66,15 +75,25 @@ type Options struct {
 	AgentName string
 	// ProviderName 是 gen_ai.provider.name（如 "anthropic"、"openai"；空则不设置）。
 	ProviderName string
-	// MaxEventValueBytes 自定义事件的值记入 span 事件时的截断长度（默认 1024）。
+	// MaxEventValueBytes 自定义事件与推理详情事件的值记入 span 时的截断长度（默认 1024）。
 	MaxEventValueBytes int
+	// MeterProvider 可选的 OpenTelemetry MeterProvider。非空时自动导出
+	// gen_ai.client.token.usage、gen_ai.client.operation.duration、gen_ai.client.time_to_first_token 直方图。
+	MeterProvider metric.MeterProvider
+	// IncludeContent 为 true 时在 chat span 上附加 gen_ai.client.inference.operation.details 事件
+	// 并附带截断后的模型输出预览（默认 false，遵守 OTel 默认不采集内容的隐私约定）。
+	IncludeContent bool
 }
 
-// Observer 实现 observer.Observer、observer.LLMObserver、observer.ContextObserver
-// 与 observer.CustomEventObserver。并发安全。
+// Observer 实现 observer.Observer、observer.LLMObserver、observer.ContextObserver、
+// observer.LLMContextObserver 与 observer.CustomEventObserver。并发安全。
 type Observer struct {
 	tracer trace.Tracer
 	opts   Options
+
+	tokenUsageHist metric.Int64Histogram
+	opDurationHist metric.Float64Histogram
+	ttftHist       metric.Float64Histogram
 
 	mu    sync.Mutex
 	runs  map[string]*runSpan                  // 运行 ID → invoke_agent
@@ -102,13 +121,26 @@ func New(tp trace.TracerProvider, opts ...Options) *Observer {
 	if o.MaxEventValueBytes <= 0 {
 		o.MaxEventValueBytes = 1024
 	}
-	return &Observer{
+	obs := &Observer{
 		tracer: tp.Tracer("github.com/Dream355873200/GoAgent"),
 		opts:   o,
 		runs:   map[string]*runSpan{},
 		tools:  map[string]trace.Span{},
 		llm:    map[*observer.LLMCallInfo]trace.Span{},
 	}
+	if o.MeterProvider != nil {
+		m := o.MeterProvider.Meter("github.com/Dream355873200/GoAgent")
+		obs.tokenUsageHist, _ = m.Int64Histogram(MetricTokenUsage,
+			metric.WithUnit("{token}"),
+			metric.WithDescription("Measures number of input and output tokens used"))
+		obs.opDurationHist, _ = m.Float64Histogram(MetricOperationDuration,
+			metric.WithUnit("s"),
+			metric.WithDescription("GenAI operation duration"))
+		obs.ttftHist, _ = m.Float64Histogram(MetricTimeToFirstToken,
+			metric.WithUnit("s"),
+			metric.WithDescription("Time to generate first token for streaming responses"))
+	}
+	return obs
 }
 
 func (o *Observer) common(attrs ...attribute.KeyValue) []attribute.KeyValue {
@@ -216,6 +248,18 @@ func (o *Observer) OnLLMStart(ctx context.Context, info *observer.LLMCallInfo) {
 	o.mu.Unlock()
 }
 
+// LLMContext 把当前正在进行的 chat span 放进 provider 调用使用的 ctx，
+// 使 provider 内部经 otelhttp 等发起的出站请求成为 chat span 的子 span。
+func (o *Observer) LLMContext(ctx context.Context, info *observer.LLMCallInfo) context.Context {
+	o.mu.Lock()
+	span := o.llm[info]
+	o.mu.Unlock()
+	if span == nil {
+		return ctx
+	}
+	return trace.ContextWithSpan(ctx, span)
+}
+
 func (o *Observer) takeLLM(info *observer.LLMCallInfo) trace.Span {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -224,28 +268,83 @@ func (o *Observer) takeLLM(info *observer.LLMCallInfo) trace.Span {
 	return span
 }
 
-// OnLLMDone 记下用量与结束原因并结束 chat span。
+// OnLLMDone 记下用量、指标与结束原因并结束 chat span。
 func (o *Observer) OnLLMDone(ctx context.Context, info *observer.LLMCallInfo, result *observer.LLMResult) {
 	span := o.takeLLM(info)
 	if span == nil {
 		return
 	}
+	reqModel := ""
+	if info != nil {
+		reqModel = info.Model
+	}
 	if result != nil {
-		span.SetAttributes(attribute.String(AttrResponseModel, result.Model))
+		respModel := result.Model
+		if respModel == "" {
+			respModel = reqModel
+		}
+		span.SetAttributes(attribute.String(AttrResponseModel, respModel))
 		if result.StopReason != "" {
 			span.SetAttributes(attribute.StringSlice(AttrFinishReasons, []string{result.StopReason}))
 		}
 		if u := result.Usage; u != nil {
+			totalIn := u.InputTokens + u.CacheReadTokens + u.CacheCreateTokens
 			// gen_ai.usage.input_tokens 按约定包含缓存命中与写入的部分。
 			span.SetAttributes(
-				attribute.Int(AttrInputTokens, u.InputTokens+u.CacheReadTokens+u.CacheCreateTokens),
+				attribute.Int(AttrInputTokens, totalIn),
 				attribute.Int(AttrOutputTokens, u.OutputTokens))
+			if u.ReasoningTokens > 0 {
+				span.SetAttributes(attribute.Int(AttrReasoningTokens, u.ReasoningTokens))
+			}
 			if u.CacheReadTokens > 0 {
 				span.SetAttributes(attribute.Int(AttrCacheReadTokens, u.CacheReadTokens))
 			}
 			if u.CacheCreateTokens > 0 {
 				span.SetAttributes(attribute.Int(AttrCacheCreationTokens, u.CacheCreateTokens))
 			}
+			if o.tokenUsageHist != nil {
+				base := o.common(
+					attribute.String(AttrOperationName, "chat"),
+					attribute.String(AttrRequestModel, reqModel),
+					attribute.String(AttrResponseModel, respModel),
+				)
+				if totalIn > 0 {
+					o.tokenUsageHist.Record(ctx, int64(totalIn), metric.WithAttributes(append(base, attribute.String(AttrTokenType, "input"))...))
+				}
+				if u.OutputTokens > 0 {
+					o.tokenUsageHist.Record(ctx, int64(u.OutputTokens), metric.WithAttributes(append(base, attribute.String(AttrTokenType, "output"))...))
+				}
+			}
+		}
+		metricAttrs := o.common(
+			attribute.String(AttrOperationName, "chat"),
+			attribute.String(AttrRequestModel, reqModel),
+			attribute.String(AttrResponseModel, respModel),
+		)
+		if o.opDurationHist != nil && result.Duration >= 0 {
+			o.opDurationHist.Record(ctx, result.Duration.Seconds(), metric.WithAttributes(metricAttrs...))
+		}
+		if o.ttftHist != nil && (result.TimeToFirstToken > 0 || result.OutputTextLen > 0 || result.ThinkingLen > 0 || result.NumToolCalls > 0) {
+			o.ttftHist.Record(ctx, result.TimeToFirstToken.Seconds(), metric.WithAttributes(metricAttrs...))
+		}
+		if o.opts.IncludeContent {
+			evAttrs := []attribute.KeyValue{
+				attribute.String(AttrResponseModel, respModel),
+				attribute.Int("goagent.output_text_len", result.OutputTextLen),
+				attribute.Int("goagent.thinking_len", result.ThinkingLen),
+				attribute.Int("goagent.num_tool_calls", result.NumToolCalls),
+			}
+			if result.StopReason != "" {
+				evAttrs = append(evAttrs, attribute.StringSlice(AttrFinishReasons, []string{result.StopReason}))
+			}
+			if result.OutputText != "" {
+				preview := result.OutputText
+				if len(preview) > o.opts.MaxEventValueBytes {
+					preview = preview[:o.opts.MaxEventValueBytes] + "…"
+				}
+				evAttrs = append(evAttrs, attribute.String("gen_ai.output.messages", preview))
+			}
+			span.AddEvent(EventInferenceDetails, trace.WithAttributes(evAttrs...))
 		}
 	}
 	span.End()
@@ -257,10 +356,19 @@ func (o *Observer) OnLLMError(ctx context.Context, info *observer.LLMCallInfo, e
 	if span == nil {
 		return
 	}
+	errType := "error"
 	if err != nil {
+		errType = errorType(err)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, err.Error())
-		span.SetAttributes(attribute.String(AttrErrorType, errorType(err)))
+		span.SetAttributes(attribute.String(AttrErrorType, errType))
+	}
+	if o.opDurationHist != nil && info != nil {
+		o.opDurationHist.Record(ctx, 0, metric.WithAttributes(o.common(
+			attribute.String(AttrOperationName, "chat"),
+			attribute.String(AttrRequestModel, info.Model),
+			attribute.String(AttrErrorType, errType),
+		)...))
 	}
 	span.End()
 }
@@ -385,5 +493,6 @@ var (
 	_ observer.Observer            = (*Observer)(nil)
 	_ observer.LLMObserver         = (*Observer)(nil)
 	_ observer.ContextObserver     = (*Observer)(nil)
+	_ observer.LLMContextObserver  = (*Observer)(nil)
 	_ observer.CustomEventObserver = (*Observer)(nil)
 )

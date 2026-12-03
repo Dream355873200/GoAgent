@@ -14,6 +14,8 @@ import (
 	"github.com/Dream355873200/GoAgent/session"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
@@ -228,5 +230,102 @@ func TestLLMErrorSpan(t *testing.T) {
 	}
 	if _, ok := attr(run, oteltrace.AttrConversationID).AsInterface().(string); ok {
 		t.Fatal("临时运行不应设置 gen_ai.conversation.id")
+	}
+}
+
+// providerWithSpan 模拟 provider 内部经 otelhttp 等使用 LLMContext 发起出站 HTTP span。
+type providerWithSpan struct {
+	tracer trace.Tracer
+}
+
+func (p providerWithSpan) Capabilities() provider.Capabilities {
+	return provider.Capabilities{ModelID: "m4-model", ContextWindow: 128000}
+}
+
+func (p providerWithSpan) Complete(context.Context, *provider.Request) (*provider.Response, error) {
+	return nil, errors.New("unused")
+}
+
+func (p providerWithSpan) Stream(ctx context.Context, _ *provider.Request) (<-chan provider.StreamEvent, error) {
+	_, httpSpan := p.tracer.Start(ctx, "http.post /v1/messages")
+	httpSpan.End()
+	ch := make(chan provider.StreamEvent, 3)
+	ch <- provider.StreamEvent{Type: provider.EventTextDelta, Text: "otel ok"}
+	ch <- provider.StreamEvent{Type: provider.EventUsage, Usage: &provider.Usage{
+		InputTokens:     50,
+		OutputTokens:    12,
+		ReasoningTokens: 7,
+	}}
+	ch <- provider.StreamEvent{Type: provider.EventMessageComplete, StopReason: provider.StopEndTurn}
+	close(ch)
+	return ch, nil
+}
+
+// 验证 OTel GenAI 三支柱：LLMContext 子 span 传播、Metrics 直方图、ReasoningTokens 与 IncludeContent 推理事件。
+func TestM4_MetricsLLMContextAndEvents(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	defer tp.Shutdown(context.Background())
+
+	reader := sdkmetric.NewManualReader()
+	mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	defer mp.Shutdown(context.Background())
+
+	obs := oteltrace.New(tp, oteltrace.Options{
+		ProviderName:   "anthropic",
+		MeterProvider:  mp,
+		IncludeContent: true,
+	})
+	app := goagent.New(
+		goagent.WithProvider(providerWithSpan{tracer: tp.Tracer("provider-http")}),
+		goagent.WithObservers(obs),
+	)
+	for ev := range app.Run(context.Background(), "hello") {
+		if ev.Type == goagent.EventError {
+			t.Fatalf("运行出错: %v", ev.Error)
+		}
+	}
+
+	var chatSpan, httpSpan sdktrace.ReadOnlySpan
+	for _, s := range rec.Ended() {
+		switch s.Name() {
+		case "chat m4-model":
+			chatSpan = s
+		case "http.post /v1/messages":
+			httpSpan = s
+		}
+	}
+	if chatSpan == nil || httpSpan == nil {
+		t.Fatalf("应同时存在 chat 与 provider http span，实际: %d 个", len(rec.Ended()))
+	}
+	if httpSpan.Parent().SpanID() != chatSpan.SpanContext().SpanID() {
+		t.Fatalf("provider 内部 span 应成为 chat span 的子 span: got parent=%s want=%s",
+			httpSpan.Parent().SpanID(), chatSpan.SpanContext().SpanID())
+	}
+	if attr(chatSpan, oteltrace.AttrReasoningTokens).AsInt64() != 7 {
+		t.Fatalf("chat span 应记录 gen_ai.usage.reasoning_tokens=7: %v", chatSpan.Attributes())
+	}
+	if !hasEvent(chatSpan, oteltrace.EventInferenceDetails) {
+		t.Fatal("IncludeContent=true 时应附加 gen_ai.client.inference.operation.details 事件")
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	seenMetrics := map[string]bool{}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			seenMetrics[m.Name] = true
+		}
+	}
+	for _, want := range []string{
+		oteltrace.MetricTokenUsage,
+		oteltrace.MetricOperationDuration,
+		oteltrace.MetricTimeToFirstToken,
+	} {
+		if !seenMetrics[want] {
+			t.Fatalf("缺少指标 %s，已采集: %v", want, seenMetrics)
+		}
 	}
 }

@@ -3,11 +3,14 @@ package goagent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
 	"github.com/Dream355873200/GoAgent/agent"
 	"github.com/Dream355873200/GoAgent/mcp"
+	"github.com/Dream355873200/GoAgent/message"
+	"github.com/Dream355873200/GoAgent/provider"
 )
 
 // mcpConnectTimeout 单个 MCP 服务器建连 + 握手 + 工具发现的超时。
@@ -155,12 +158,54 @@ func deepCopyMap(m map[string]any) map[string]any {
 	return out
 }
 
+// SamplingViaProvider 返回一个将 MCP sampling/createMessage 请求桥接到
+// GoAgent Provider 的 SamplingHandler。
+func SamplingViaProvider(p provider.Provider) mcp.SamplingHandler {
+	return func(ctx context.Context, req mcp.SamplingRequest) (*mcp.SamplingResult, error) {
+		if p == nil {
+			return nil, errors.New("goagent: 未配置 Provider，无法处理 MCP sampling 请求")
+		}
+		msgs := make([]message.Message, 0, len(req.Messages))
+		for _, m := range req.Messages {
+			role := message.RoleUser
+			if strings.EqualFold(m.Role, "assistant") {
+				role = message.RoleAssistant
+			}
+			msgs = append(msgs, message.Message{
+				Role:    role,
+				Content: []message.ContentBlock{{Type: "text", Text: m.Text}},
+			})
+		}
+		pReq := &provider.Request{
+			SystemPrompt: req.SystemPrompt,
+			Messages:     msgs,
+			MaxTokens:    req.MaxTokens,
+		}
+		resp, err := p.Complete(ctx, pReq)
+		if err != nil {
+			return nil, err
+		}
+		return &mcp.SamplingResult{
+			Model:      p.Capabilities().ModelID,
+			Text:       message.ExtractText(resp.Message),
+			StopReason: string(resp.StopReason),
+		}, nil
+	}
+}
+
 // mcpServerConfig 把 WithMCP 的配置映射为 mcp.ServerConfig。
 // Transport 为空时按 Command/URL 推断；Auth 作为 Authorization 请求头。
 func mcpServerConfig(srv agent.MCPServerConfig) mcp.ServerConfig {
 	cfg := mcp.ServerConfig{Name: srv.Name}
-	useHTTP := srv.Transport == "http" || (srv.Transport == "" && srv.Command == "" && srv.URL != "")
-	if useHTTP {
+	for _, uri := range srv.Roots {
+		if uri != "" {
+			cfg.Roots = append(cfg.Roots, mcp.Root{URI: uri})
+		}
+	}
+	t := strings.ToLower(srv.Transport)
+	useRemote := t == "http" || t == "sse" || (t == "" && srv.Command == "" && srv.URL != "")
+	if useRemote {
+		cfg.Transport = t
 		cfg.URL = srv.URL
 		if len(srv.Headers) > 0 || srv.Auth != "" {
 			cfg.Headers = make(map[string]string, len(srv.Headers)+1)
@@ -188,6 +233,9 @@ func (a *App) initMCP() {
 	for _, srv := range a.config.mcpServers {
 		cfg := mcpServerConfig(srv)
 		cfg.Elicit = ElicitViaAskUser
+		if srv.EnableSampling && a.Provider() != nil {
+			cfg.Sampling = SamplingViaProvider(a.Provider())
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), mcpConnectTimeout)
 		client, tools, err := mcp.Connect(ctx, cfg)
 		cancel()

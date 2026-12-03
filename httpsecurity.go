@@ -74,7 +74,9 @@ func (s *httpSecurity) wrap(next http.Handler) http.Handler {
 			}
 		}
 
-		if s.token != "" && !s.authorized(r) {
+		// A2A AgentCard 发现端点允许无令牌公开读取，其余端点执行鉴权。
+		isAgentCard := r.Method == http.MethodGet && (r.URL.Path == "/.well-known/agent-card.json" || r.URL.Path == "/.well-known/agent.json")
+		if s.token != "" && !isAgentCard && !s.authorized(r) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="goagent"`)
 			http.Error(w, "未授权", http.StatusUnauthorized)
 			return

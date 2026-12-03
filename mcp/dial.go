@@ -7,8 +7,37 @@ import (
 	"fmt"
 )
 
+// Root 表示向 MCP 服务器暴露的一个根目录（roots/list）。
+type Root struct {
+	URI  string
+	Name string
+}
+
+// SamplingRequest 是 MCP 服务器发起的 sampling/createMessage 请求。
+type SamplingRequest struct {
+	SystemPrompt string
+	Messages     []SamplingMessage
+	MaxTokens    int
+}
+
+// SamplingMessage 是 sampling 请求中的一条消息。
+type SamplingMessage struct {
+	Role string
+	Text string
+}
+
+// SamplingResult 是 sampling/createMessage 的响应。
+type SamplingResult struct {
+	Model      string
+	Text       string
+	StopReason string
+}
+
+// SamplingHandler 处理 MCP 服务器的 sampling/createMessage 推理回调。
+type SamplingHandler func(ctx context.Context, req SamplingRequest) (*SamplingResult, error)
+
 // ServerConfig 一个 MCP 服务器的连接配置。
-// 本地服务器用 Command（stdio），远程服务器用 URL（Streamable HTTP），二选一。
+// 本地服务器用 Command（stdio），远程服务器用 URL（Streamable HTTP 或 legacy SSE），二选一。
 type ServerConfig struct {
 	Name string // 配置名（工具注册名前缀，见 ToolName）
 
@@ -18,12 +47,20 @@ type ServerConfig struct {
 	Env     map[string]string // 在继承的进程环境变量之上追加/覆盖
 	Dir     string            // 子进程工作目录
 
-	// Streamable HTTP
-	URL     string
-	Headers map[string]string // 附加请求头（如 Authorization）
+	// 远程传输（Streamable HTTP / legacy SSE）
+	Transport string            // ""（自动：优先 Streamable HTTP，失败回退 SSE）| "http" | "sse"
+	URL       string
+	Headers   map[string]string // 附加请求头（如 Authorization）
+	OAuth     *OAuthConfig      // 可选 OAuth 2.1 + PKCE + RFC 9728 认证
 
 	// ProtocolVersion 握手时请求的协议版本（空 = DefaultProtocolVersion）。
 	ProtocolVersion string
+
+	// Roots 向服务器声明的根目录列表（roots/list）。非空时自动向 SDK 客户端注册。
+	Roots []Root
+
+	// Sampling 处理服务器发起的 sampling/createMessage 请求（可选）。
+	Sampling SamplingHandler
 
 	// Elicit 处理服务器在工具调用中向用户索取的输入（elicitation/create，见
 	// ElicitHandler）。为空时不向服务器声明 elicitation 能力。WithMCP 连接的

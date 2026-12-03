@@ -245,9 +245,13 @@ type LLMResult struct {
 	Turn int
 	// Duration 从 Stream 建立到流消费完毕的耗时。
 	Duration time.Duration
+	// TimeToFirstToken 从请求发出到收到首个正文/思考/工具片段的耗时（0 表示未采集或空响应）。
+	TimeToFirstToken time.Duration
 	// StopReason 停止原因（end_turn / max_tokens / tool_use…，可能为空）。
 	StopReason string
-	// OutputText 正文文本总长度（字节）。
+	// OutputText 正文文本（仅当观察者明确开启内容采集时才应导出）。
+	OutputText string
+	// OutputTextLen 正文文本总长度（字节）。
 	OutputTextLen int
 	// ThinkingLen 思考文本总长度（字节）。
 	ThinkingLen int
@@ -312,6 +316,13 @@ type ContextObserver interface {
 	ToolContext(ctx context.Context) context.Context
 }
 
+// LLMContextObserver 是可选接口：在 OnLLMStart 之后、调用 provider.Stream 之前被调用，
+// 观察者借此把 chat span 写入 provider 使用的 ctx，使 provider 内部的 otelhttp 等出站调用
+// 自动成为 chat span 的子 span。
+type LLMContextObserver interface {
+	LLMContext(ctx context.Context, info *LLMCallInfo) context.Context
+}
+
 // MultiObserver 同样转发可选接口：成员实现了哪个就转发给哪个。
 
 func (m *MultiObserver) RunContext(ctx context.Context) context.Context {
@@ -327,6 +338,15 @@ func (m *MultiObserver) ToolContext(ctx context.Context) context.Context {
 	for _, o := range m.observers {
 		if co, ok := o.(ContextObserver); ok {
 			ctx = co.ToolContext(ctx)
+		}
+	}
+	return ctx
+}
+
+func (m *MultiObserver) LLMContext(ctx context.Context, info *LLMCallInfo) context.Context {
+	for _, o := range m.observers {
+		if lo, ok := o.(LLMContextObserver); ok {
+			ctx = lo.LLMContext(ctx, info)
 		}
 	}
 	return ctx

@@ -50,33 +50,70 @@ func dialSDK(ctx context.Context, cfg ServerConfig) (*Client, error) {
 			c.deliverProgress(fmt.Sprint(p.ProgressToken), Progress{Progress: p.Progress, Total: p.Total, Message: p.Message})
 		},
 	}
+	caps := &sdk.ClientCapabilities{}
+	hasCaps := false
 	if handler := cfg.Elicit; handler != nil {
 		// 设置处理函数即向服务器声明 elicitation 能力（form 与 url 两种模式）。
 		opts.ElicitationHandler = func(ctx context.Context, req *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
 			return c.handleElicit(ctx, handler, req)
 		}
-		opts.Capabilities = &sdk.ClientCapabilities{
-			RootsV2:     &sdk.RootCapabilities{ListChanged: true},
-			Elicitation: &sdk.ElicitationCapabilities{Form: &sdk.FormElicitationCapabilities{}, URL: &sdk.URLElicitationCapabilities{}},
+		caps.Elicitation = &sdk.ElicitationCapabilities{
+			Form: &sdk.FormElicitationCapabilities{},
+			URL:  &sdk.URLElicitationCapabilities{},
 		}
+		hasCaps = true
+	}
+	if len(cfg.Roots) > 0 {
+		caps.RootsV2 = &sdk.RootCapabilities{ListChanged: true}
+		hasCaps = true
+	}
+	if sampler := cfg.Sampling; sampler != nil {
+		opts.CreateMessageHandler = func(ctx context.Context, req *sdk.CreateMessageRequest) (*sdk.CreateMessageResult, error) {
+			return handleSampling(ctx, sampler, req)
+		}
+		caps.Sampling = &sdk.SamplingCapabilities{}
+		hasCaps = true
+	}
+	if hasCaps {
+		opts.Capabilities = caps
 	}
 	client := sdk.NewClient(&sdk.Implementation{Name: "goagent", Version: clientVersion}, opts)
-
-	var transport sdk.Transport
-	if cfg.Command != "" {
-		c.stderr = &tailBuffer{max: 4096}
-		transport = &stdioTransport{cfg: StdioConfig{Command: cfg.Command, Args: cfg.Args, Env: cfg.Env, Dir: cfg.Dir}, stderr: c.stderr}
-	} else {
-		transport = &sdk.StreamableClientTransport{
-			Endpoint:   cfg.URL,
-			HTTPClient: &http.Client{Transport: headerTransport{headers: cfg.Headers, base: http.DefaultTransport}},
+	if len(cfg.Roots) > 0 {
+		roots := make([]*sdk.Root, 0, len(cfg.Roots))
+		for _, r := range cfg.Roots {
+			roots = append(roots, &sdk.Root{URI: r.URI, Name: r.Name})
 		}
+		client.AddRoots(roots...)
 	}
+
 	version := cfg.ProtocolVersion
 	if version == "" {
 		version = DefaultProtocolVersion
 	}
-	session, err := client.Connect(ctx, transport, &sdk.ClientSessionOptions{ProtocolVersion: version})
+
+	var session *sdk.ClientSession
+	var err error
+	if cfg.Command != "" {
+		c.stderr = &tailBuffer{max: 4096}
+		transport := &stdioTransport{cfg: StdioConfig{Command: cfg.Command, Args: cfg.Args, Env: cfg.Env, Dir: cfg.Dir}, stderr: c.stderr}
+		session, err = client.Connect(ctx, transport, &sdk.ClientSessionOptions{ProtocolVersion: version})
+	} else {
+		httpClient := buildMCPHTTPClient(cfg)
+		switch strings.ToLower(cfg.Transport) {
+		case "sse":
+			session, err = client.Connect(ctx, &sdk.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, &sdk.ClientSessionOptions{ProtocolVersion: version})
+		case "http":
+			session, err = client.Connect(ctx, &sdk.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, &sdk.ClientSessionOptions{ProtocolVersion: version})
+		default:
+			// 自动模式：优先 Streamable HTTP，握手失败时自动回退旧版 HTTP+SSE 传输。
+			session, err = client.Connect(ctx, &sdk.StreamableClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, &sdk.ClientSessionOptions{ProtocolVersion: version})
+			if err != nil && ctx.Err() == nil {
+				if sseSess, sseErr := client.Connect(ctx, &sdk.SSEClientTransport{Endpoint: cfg.URL, HTTPClient: httpClient}, &sdk.ClientSessionOptions{ProtocolVersion: version}); sseErr == nil {
+					session, err = sseSess, nil
+				}
+			}
+		}
+	}
 	if err != nil {
 		if c.stderr != nil {
 			if tail := c.stderr.String(); tail != "" {
@@ -85,6 +122,7 @@ func dialSDK(ctx context.Context, cfg ServerConfig) (*Client, error) {
 		}
 		return nil, fmt.Errorf("MCP 初始化失败: %w", err)
 	}
+	c.sdkClient = client
 	c.session = session
 	c.connected = true
 	if init := session.InitializeResult(); init != nil {

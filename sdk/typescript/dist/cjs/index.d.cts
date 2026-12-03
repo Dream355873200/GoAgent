@@ -22,15 +22,17 @@
  * }
  * ```
  */
-import type { Envelope, Description, QueueItem, SessionSummary, SubagentInfo } from "./types.js";
+import type { Envelope, Description, QueueItem, SessionSummary, SubagentInfo, TaskInput, TaskPatch, ThinkingState } from "./types.js";
 export { FrameType, PROTOCOL_VERSION } from "./types.js";
-export type { Envelope, ChatRequest, Description, QueueItem, SessionSummary, SubagentInfo } from "./types.js";
+export type { Envelope, ChatRequest, Description, QueueItem, SessionSummary, SubagentInfo, TaskInput, TaskPatch, ThinkingState } from "./types.js";
 /** 客户端选项。 */
 export interface ClientOptions {
     /** 鉴权令牌（服务端配置了 WithHTTPAuthToken 时必填），以 Authorization: Bearer 发送。 */
     token?: string;
     /** 自定义 fetch（测试或运行环境没有全局 fetch 时注入）。 */
     fetch?: typeof fetch;
+    /** SSE 单帧 JSON 解析失败时的回调（默认静默跳过坏帧）。 */
+    onParseError?: (rawLine: string, error: unknown) => void;
 }
 /** 对话选项。 */
 export interface ChatOptions {
@@ -116,6 +118,7 @@ export declare class GoAgentClient {
     readonly baseUrl: string;
     private readonly token?;
     private readonly fetchImpl;
+    private readonly onParseError?;
     constructor(
     /** 引擎地址（如 http://127.0.0.1:8420）。 */
     baseUrl: string, opts?: ClientOptions);
@@ -188,12 +191,31 @@ export declare class GoAgentClient {
     getMode(sessionId?: string): Promise<string>;
     /** 设置权限模式；sessionId 非空且 mode 为空时清除该会话的设置。 */
     setMode(mode: string, sessionId?: string): Promise<void>;
+    /** 获取当前思考强度档位与可选值列表。 */
+    getThinking(sessionId?: string): Promise<ThinkingState>;
+    /** 运行时切换思考强度档位（自下一次 run 起生效）。 */
+    setThinking(effort: string): Promise<{
+        status: string;
+        effort: string;
+    }>;
+    /** 获取当前模型 ID（传 sessionId 时优先返回该会话的模型覆盖）。 */
+    getModel(sessionId?: string): Promise<{
+        model: string;
+        session?: boolean;
+    }>;
+    /** 运行时切换模型（Provider 实现 ModelSwitcher 时生效）。 */
+    setModel(model: string): Promise<{
+        status: string;
+        model: string;
+    }>;
     health(): Promise<{
         status: string;
         tools: number;
     }>;
     /** 协议自描述（版本 / 帧类型表 / 端点表），客户端做兼容性校验用。 */
     protocol(): Promise<Description>;
+    /** 获取 AG-UI 1.0 能力声明（GET /agui/capabilities）。 */
+    aguiCapabilities(): Promise<Record<string, unknown>>;
     tools(): Promise<Array<{
         name: string;
         description: string;
@@ -204,23 +226,35 @@ export declare class GoAgentClient {
     /** 会话完整消息历史（前端重开项目或断线重连时的回放源）。 */
     messages(sessionId: string): Promise<unknown[]>;
     tasks(sessionId?: string): Promise<unknown[]>;
+    createTask(task: TaskInput, sessionId?: string): Promise<unknown>;
     task(taskId: string, sessionId?: string): Promise<unknown>;
+    updateTask(taskId: string, patch: TaskPatch, sessionId?: string): Promise<unknown>;
+    deleteTask(taskId: string, sessionId?: string): Promise<void>;
     plan(): Promise<{
         active: boolean;
         state: string;
         file_path: string;
         content: string;
     }>;
+    enterPlan(): Promise<{
+        file_path: string;
+    }>;
+    exitPlan(): Promise<{
+        content: string;
+    }>;
     bgTasks(): Promise<unknown[]>;
     stopBgTask(id: string): Promise<void>;
     usage(): Promise<unknown>;
+    audit(): Promise<unknown>;
     private headers;
     private get;
     private post;
+    private put;
+    private del;
 }
 /**
  * 解析 SSE 字节流为信封序列。只处理 data: 行（本协议不使用事件名行
  * 与多行 data），容忍跨 chunk 分帧与 CRLF 行尾；注释行（: ping 心跳）与
  * id 行（续传端点）跳过。
  */
-export declare function parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<Envelope, void, undefined>;
+export declare function parseSSE(body: ReadableStream<Uint8Array>, onParseError?: (rawLine: string, error: unknown) => void): AsyncGenerator<Envelope, void, undefined>;

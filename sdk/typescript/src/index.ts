@@ -22,10 +22,10 @@
  * }
  * ```
  */
-import type { Envelope, Description, QueueItem, SessionSummary, SubagentInfo } from "./types.js";
+import type { Envelope, Description, QueueItem, SessionSummary, SubagentInfo, TaskInput, TaskPatch, ThinkingState } from "./types.js";
 
 export { FrameType, PROTOCOL_VERSION } from "./types.js";
-export type { Envelope, ChatRequest, Description, QueueItem, SessionSummary, SubagentInfo } from "./types.js";
+export type { Envelope, ChatRequest, Description, QueueItem, SessionSummary, SubagentInfo, TaskInput, TaskPatch, ThinkingState } from "./types.js";
 
 /** 客户端选项。 */
 export interface ClientOptions {
@@ -33,6 +33,8 @@ export interface ClientOptions {
   token?: string;
   /** 自定义 fetch（测试或运行环境没有全局 fetch 时注入）。 */
   fetch?: typeof fetch;
+  /** SSE 单帧 JSON 解析失败时的回调（默认静默跳过坏帧）。 */
+  onParseError?: (rawLine: string, error: unknown) => void;
 }
 
 /** 对话选项。 */
@@ -128,6 +130,7 @@ export class GoAgentError extends Error {
 export class GoAgentClient {
   private readonly token?: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly onParseError?: (rawLine: string, error: unknown) => void;
 
   constructor(
     /** 引擎地址（如 http://127.0.0.1:8420）。 */
@@ -136,6 +139,7 @@ export class GoAgentClient {
   ) {
     this.token = opts.token;
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
+    this.onParseError = opts.onParseError;
   }
 
   // ---------- 对话（SSE 流式） ----------
@@ -161,7 +165,7 @@ export class GoAgentClient {
       throw new GoAgentError(await res.text().catch(() => res.statusText), res.status);
     }
     if (!req.autoResume) {
-      yield* parseSSE(res.body);
+      yield* parseSSE(res.body, this.onParseError);
       return;
     }
     const { retries = 5, delayMs = 1000 } = req.autoResume === true ? {} : req.autoResume;
@@ -170,7 +174,7 @@ export class GoAgentClient {
     let body: ReadableStream<Uint8Array> = res.body;
     for (let attempt = 0; ; ) {
       try {
-        for await (const frame of parseSSE(body)) {
+        for await (const frame of parseSSE(body, this.onParseError)) {
           if (frame.session_id) sessionId = frame.session_id;
           if (frame.session_seq) last = frame.session_seq;
           attempt = 0;
@@ -200,7 +204,7 @@ export class GoAgentClient {
    * 续传位置早于服务端缓冲时首帧为 resync。非 follow 模式下会话空闲后以 metadata 结束。
    */
   async *resume(sessionId: string, opts: ResumeOptions = {}): AsyncGenerator<Envelope, void, undefined> {
-    yield* parseSSE(await this.openStream(sessionId, opts));
+    yield* parseSSE(await this.openStream(sessionId, opts), this.onParseError);
   }
 
   private async openStream(sessionId: string, opts: ResumeOptions): Promise<ReadableStream<Uint8Array>> {
@@ -356,6 +360,28 @@ export class GoAgentClient {
     await this.post("/mode", { mode, session_id: sessionId });
   }
 
+  /** 获取当前思考强度档位与可选值列表。 */
+  async getThinking(sessionId?: string): Promise<ThinkingState> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.get<ThinkingState>(`/thinking${q}`);
+  }
+
+  /** 运行时切换思考强度档位（自下一次 run 起生效）。 */
+  async setThinking(effort: string): Promise<{ status: string; effort: string }> {
+    return this.post("/thinking", { effort });
+  }
+
+  /** 获取当前模型 ID（传 sessionId 时优先返回该会话的模型覆盖）。 */
+  async getModel(sessionId?: string): Promise<{ model: string; session?: boolean }> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.get(`/model${q}`);
+  }
+
+  /** 运行时切换模型（Provider 实现 ModelSwitcher 时生效）。 */
+  async setModel(model: string): Promise<{ status: string; model: string }> {
+    return this.post("/model", { model });
+  }
+
   // ---------- REST ----------
 
   async health(): Promise<{ status: string; tools: number }> {
@@ -365,6 +391,11 @@ export class GoAgentClient {
   /** 协议自描述（版本 / 帧类型表 / 端点表），客户端做兼容性校验用。 */
   async protocol(): Promise<Description> {
     return this.get("/protocol");
+  }
+
+  /** 获取 AG-UI 1.0 能力声明（GET /agui/capabilities）。 */
+  async aguiCapabilities(): Promise<Record<string, unknown>> {
+    return this.get("/agui/capabilities");
   }
 
   async tools(): Promise<Array<{ name: string; description: string; permission: string; concurrent: boolean }>> {
@@ -384,13 +415,36 @@ export class GoAgentClient {
     return this.get(sessionId ? `/tasks?session_id=${encodeURIComponent(sessionId)}` : "/tasks");
   }
 
+  async createTask(task: TaskInput, sessionId?: string): Promise<unknown> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.post(`/tasks${q}`, task);
+  }
+
   async task(taskId: string, sessionId?: string): Promise<unknown> {
     const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
     return this.get(`/tasks/${encodeURIComponent(taskId)}${q}`);
   }
 
+  async updateTask(taskId: string, patch: TaskPatch, sessionId?: string): Promise<unknown> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    return this.put(`/tasks/${encodeURIComponent(taskId)}${q}`, patch);
+  }
+
+  async deleteTask(taskId: string, sessionId?: string): Promise<void> {
+    const q = sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "";
+    await this.del(`/tasks/${encodeURIComponent(taskId)}${q}`);
+  }
+
   async plan(): Promise<{ active: boolean; state: string; file_path: string; content: string }> {
     return this.get("/plan");
+  }
+
+  async enterPlan(): Promise<{ file_path: string }> {
+    return this.post("/plan", {});
+  }
+
+  async exitPlan(): Promise<{ content: string }> {
+    return this.del<{ content: string }>("/plan");
   }
 
   async bgTasks(): Promise<unknown[]> {
@@ -403,6 +457,10 @@ export class GoAgentClient {
 
   async usage(): Promise<unknown> {
     return this.get("/usage");
+  }
+
+  async audit(): Promise<unknown> {
+    return this.get("/audit");
   }
 
   // ---------- HTTP 底座 ----------
@@ -426,6 +484,26 @@ export class GoAgentClient {
     if (!res.ok) throw new GoAgentError(await res.text().catch(() => res.statusText), res.status);
     return res.json() as Promise<T>;
   }
+
+  private async put<T = Record<string, unknown>>(path: string, body: unknown): Promise<T> {
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: "PUT",
+      headers: this.headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new GoAgentError(await res.text().catch(() => res.statusText), res.status);
+    return res.json() as Promise<T>;
+  }
+
+  private async del<T = void>(path: string): Promise<T> {
+    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
+      method: "DELETE",
+      headers: this.headers(),
+    });
+    if (!res.ok) throw new GoAgentError(await res.text().catch(() => res.statusText), res.status);
+    if (res.status === 204) return undefined as T;
+    return res.json() as Promise<T>;
+  }
 }
 
 /**
@@ -433,7 +511,10 @@ export class GoAgentClient {
  * 与多行 data），容忍跨 chunk 分帧与 CRLF 行尾；注释行（: ping 心跳）与
  * id 行（续传端点）跳过。
  */
-export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<Envelope, void, undefined> {
+export async function* parseSSE(
+  body: ReadableStream<Uint8Array>,
+  onParseError?: (rawLine: string, error: unknown) => void,
+): AsyncGenerator<Envelope, void, undefined> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buf = "";
@@ -447,10 +528,11 @@ export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerato
         const line = buf.slice(0, nl).replace(/\r$/, "");
         buf = buf.slice(nl + 1);
         if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trimStart();
         try {
-          yield JSON.parse(line.slice(5).trimStart()) as Envelope;
-        } catch {
-          // 坏帧跳过（半截 JSON / 非协议行）
+          yield JSON.parse(payload) as Envelope;
+        } catch (err) {
+          onParseError?.(payload, err);
         }
       }
     }

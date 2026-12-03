@@ -33,12 +33,24 @@ const (
 	TypeReasoningMessageEnd     = "REASONING_MESSAGE_END"
 	TypeReasoningEnd            = "REASONING_END"
 	TypeMessagesSnapshot        = "MESSAGES_SNAPSHOT"
+	TypeStateSnapshot           = "STATE_SNAPSHOT"
+	TypeStateDelta              = "STATE_DELTA"
+	TypeStepStarted             = "STEP_STARTED"
+	TypeStepFinished            = "STEP_FINISHED"
 	TypeActivitySnapshot        = "ACTIVITY_SNAPSHOT"
 	TypeCustom                  = "CUSTOM"
 	TypeSubagentStarted         = "SUBAGENT_STARTED"
 	TypeSubagentFinished        = "SUBAGENT_FINISHED"
 	TypeSubagentError           = "SUBAGENT_ERROR"
 )
+
+// JsonPatchOp 是 RFC 6902 JSON Patch 操作（用于 STATE_DELTA.delta）。
+type JsonPatchOp struct {
+	Op    string `json:"op"`
+	Path  string `json:"path"`
+	From  string `json:"from,omitempty"`
+	Value any    `json:"value,omitempty"`
+}
 
 // Metadata 是事件、消息、中断上的开放键值（键 ag-ui 保留给协议本身；GoAgent
 // 的键以 "goagent." 为前缀）。
@@ -77,6 +89,11 @@ type Event struct {
 	ToolCallName    string `json:"toolCallName,omitempty"`
 	ParentMessageID string `json:"parentMessageId,omitempty"`
 
+	// 状态与步骤
+	Snapshot   any           `json:"snapshot,omitempty"`
+	StateDelta []JsonPatchOp `json:"-"`
+	StepName   string        `json:"stepName,omitempty"`
+
 	// 子代理归属与生命周期
 	SubagentRunID       string           `json:"subagentRunId,omitempty"`
 	ParentSubagentRunID string           `json:"parentSubagentRunId,omitempty"`
@@ -85,17 +102,72 @@ type Event struct {
 	SubagentOutcome     *SubagentOutcome `json:"-"`
 }
 
-// MarshalJSON 处理两处同名不同义的字段：SUBAGENT_FINISHED 的 outcome 与
-// RUN_FINISHED 的 outcome 形状不同，在 Go 里分开存放、线上合成同一个键。
+// MarshalJSON 处理两处同名不同义的字段：
+//  1. SUBAGENT_FINISHED 的 outcome 与 RUN_FINISHED 的 outcome 形状不同；
+//  2. STATE_DELTA 的 delta 是 RFC 6902 JSON Patch 数组，而消息/工具事件的 delta 是字符串。
 func (e Event) MarshalJSON() ([]byte, error) {
 	type plain Event
-	if e.SubagentOutcome == nil {
+	switch {
+	case e.SubagentOutcome != nil:
+		return json.Marshal(struct {
+			plain
+			Outcome *SubagentOutcome `json:"outcome"`
+		}{plain(e), e.SubagentOutcome})
+	case e.Type == TypeStateDelta:
+		patch := e.StateDelta
+		if patch == nil {
+			patch = []JsonPatchOp{}
+		}
+		return json.Marshal(struct {
+			plain
+			Delta []JsonPatchOp `json:"delta"`
+		}{plain(e), patch})
+	default:
 		return json.Marshal(plain(e))
 	}
-	return json.Marshal(struct {
-		plain
-		Outcome *SubagentOutcome `json:"outcome"`
-	}{plain(e), e.SubagentOutcome})
+}
+
+// UnmarshalJSON 与 MarshalJSON 对称，正确解析 STATE_DELTA（数组 delta）与
+// SUBAGENT_FINISHED（SubagentOutcome）两类同名异构字段。
+func (e *Event) UnmarshalJSON(data []byte) error {
+	var head struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &head); err != nil {
+		return err
+	}
+	type plain Event
+	switch head.Type {
+	case TypeStateDelta:
+		var aux struct {
+			plain
+			Delta []JsonPatchOp `json:"delta"`
+		}
+		if err := json.Unmarshal(data, &aux); err != nil {
+			return err
+		}
+		*e = Event(aux.plain)
+		e.StateDelta = aux.Delta
+		return nil
+	case TypeSubagentFinished:
+		var aux struct {
+			plain
+			Outcome *SubagentOutcome `json:"outcome"`
+		}
+		if err := json.Unmarshal(data, &aux); err != nil {
+			return err
+		}
+		*e = Event(aux.plain)
+		e.SubagentOutcome = aux.Outcome
+		return nil
+	default:
+		var p plain
+		if err := json.Unmarshal(data, &p); err != nil {
+			return err
+		}
+		*e = Event(p)
+		return nil
+	}
 }
 
 // RunOutcome 是 RUN_FINISHED 的结束原因：success（可带 pendingToolCallIds）、
@@ -207,10 +279,19 @@ type AgentCapabilities struct {
 	Identity       *IdentityCapabilities       `json:"identity,omitempty"`
 	Transport      *TransportCapabilities      `json:"transport,omitempty"`
 	Tools          *ToolsCapabilities          `json:"tools,omitempty"`
+	State          *StateCapabilities          `json:"state,omitempty"`
 	MultiAgent     *MultiAgentCapabilities     `json:"multiAgent,omitempty"`
 	Reasoning      *ReasoningCapabilities      `json:"reasoning,omitempty"`
 	HumanInTheLoop *HumanInTheLoopCapabilities `json:"humanInTheLoop,omitempty"`
 	Custom         map[string]any              `json:"custom,omitempty"`
+}
+
+// StateCapabilities 描述共享状态与长期记忆能力。
+type StateCapabilities struct {
+	Snapshots       bool `json:"snapshots"`
+	Deltas          bool `json:"deltas"`
+	Memory          bool `json:"memory"`
+	PersistentState bool `json:"persistentState"`
 }
 
 // IdentityCapabilities 描述 agent 自身。

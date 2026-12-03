@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -93,11 +94,6 @@ func validateAGUI(t *testing.T, def string, raw []byte) {
 type aguiFrame struct {
 	raw json.RawMessage
 	agui.Event
-	Outcome *struct {
-		Type               string           `json:"type"`
-		Interrupts         []agui.Interrupt `json:"interrupts"`
-		PendingToolCallIDs []string         `json:"pendingToolCallIds"`
-	} `json:"outcome"`
 }
 
 // postAGUI 发一次 POST /agui，读完事件流；每帧做 schema 校验，整条流做规则检查。
@@ -510,11 +506,195 @@ func TestB5_Capabilities(t *testing.T) {
 	if !caps.HumanInTheLoop.Interrupts || !caps.HumanInTheLoop.Approvals || !caps.Tools.ParallelCalls {
 		t.Fatalf("能力描述: %s", raw)
 	}
+	if caps.State == nil || !caps.State.Snapshots || !caps.State.Deltas || !caps.Transport.Resumable {
+		t.Fatalf("应声明 state snapshots/deltas 与 resumable 传输: %s", raw)
+	}
 	var desc struct {
 		Profiles []string `json:"profiles"`
 	}
 	getJSON(t, base+"/protocol", &desc)
 	if strings.Join(desc.Profiles, ",") != "v1,agui-1.0" {
 		t.Fatalf("/protocol 应声明 v1 与 agui-1.0 两个剖面: %v", desc.Profiles)
+	}
+}
+
+// AG-UI 1.0 STATE_SNAPSHOT / STATE_DELTA / STEP_STARTED / STEP_FINISHED + RunAgentInput.State 透传 + A2A 服务端。
+func TestM4_AGUIStateStepAndA2A(t *testing.T) {
+	// 1) AG-UI State + Step 逐帧通过官方 schema-1.0.json 校验
+	var seenState string
+	p := &agentScript{steps: map[string][]string{
+		"": {"tool:update_state", "状态已更新"},
+	}}
+	app := New(WithProvider(p), WithSessionManager(session.NewManager(session.NewMemoryStore())))
+	app.Tool("update_state", ToolDef{
+		Description: "更新共享状态",
+		Permission:  ReadOnly,
+		Execute: func(ctx Context, _ json.RawMessage) (string, error) {
+			seenState = string(AGUIStateFromContext(ctx))
+			if err := EmitStepStart(ctx, "planning"); err != nil {
+				return "", err
+			}
+			if err := EmitStateSnapshot(ctx, map[string]any{"count": 1, "phase": "init"}); err != nil {
+				return "", err
+			}
+			if err := EmitStateDelta(ctx, []agui.JsonPatchOp{
+				{Op: "replace", Path: "/count", Value: 2},
+				{Op: "add", Path: "/done", Value: true},
+			}); err != nil {
+				return "", err
+			}
+			if err := EmitStepEnd(ctx, "planning"); err != nil {
+				return "", err
+			}
+			return "ok", nil
+		},
+	})
+	base := aguiServer(t, app)
+	frames := postAGUI(t, base, agui.RunAgentInput{
+		ThreadID: "th-state",
+		RunID:    "run-state",
+		State:    json.RawMessage(`{"user":"alice"}`),
+		Messages: []agui.Message{{ID: "m1", Role: "user", Content: "go"}},
+	}, false)
+	var gotSnap, gotDelta, gotStepStart, gotStepEnd bool
+	for _, f := range frames {
+		switch f.Type {
+		case agui.TypeStateSnapshot:
+			gotSnap = true
+		case agui.TypeStateDelta:
+			gotDelta = true
+		case agui.TypeStepStarted:
+			gotStepStart = true
+		case agui.TypeStepFinished:
+			gotStepEnd = true
+		}
+	}
+	if !gotSnap || !gotDelta || !gotStepStart || !gotStepEnd {
+		t.Fatalf("应收到 STATE_SNAPSHOT/STATE_DELTA/STEP_STARTED/STEP_FINISHED，实际: %s", aguiTypes(frames))
+	}
+	if seenState != `{"user":"alice"}` {
+		t.Fatalf("RunAgentInput.State 未透传至工具 ctx: %q", seenState)
+	}
+
+	// 2) A2A AgentCard（免鉴权）+ JSON-RPC message/send + message/stream + tasks/get
+	a2aApp := New(
+		WithProvider(&agentScript{steps: map[string][]string{
+			"": {"A2A 你好", "A2A 流式"},
+		}}),
+		WithSessionManager(session.NewManager(session.NewMemoryStore())),
+	)
+	srv := httptest.NewServer(a2aApp.HTTPHandler(HTTPConfig{
+		AuthToken: "secret-token",
+		A2A: &A2AConfig{
+			Name:        "demo-agent",
+			Description: "A2A 演示代理",
+			Version:     "1.0.0",
+		},
+	}))
+	defer srv.Close()
+
+	// AgentCard 公开可访问（无需 Bearer token）
+	cardResp, err := http.Get(srv.URL + "/.well-known/agent-card.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cardResp.Body.Close()
+	if cardResp.StatusCode != http.StatusOK {
+		t.Fatalf("agent-card 应 200，得到 %d", cardResp.StatusCode)
+	}
+	var card struct {
+		Name         string `json:"name"`
+		URL          string `json:"url"`
+		Capabilities struct {
+			Streaming bool `json:"streaming"`
+		} `json:"capabilities"`
+	}
+	if err := json.NewDecoder(cardResp.Body).Decode(&card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Name != "demo-agent" || !card.Capabilities.Streaming || !strings.HasSuffix(card.URL, "/a2a") {
+		t.Fatalf("AgentCard 内容异常: %+v", card)
+	}
+
+	// 未带 token 调用 /a2a 应被 401 拒绝
+	unauthReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/a2a", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"x"}}`))
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("未授权 /a2a 应 401，得到 %d", unauthResp.StatusCode)
+	}
+
+	// message/send
+	sendBody := `{"jsonrpc":"2.0","id":"req-1","method":"message/send","params":{"message":{"role":"user","contextId":"ctx-1","parts":[{"kind":"text","text":"hi"}]}}}`
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/a2a", strings.NewReader(sendBody))
+	req.Header.Set("Authorization", "Bearer secret-token")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var rpcResp struct {
+		Result struct {
+			ID     string `json:"id"`
+			Status struct {
+				State string `json:"state"`
+			} `json:"status"`
+			Artifacts []struct {
+				Parts []struct {
+					Text string `json:"text"`
+				} `json:"parts"`
+			} `json:"artifacts"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&rpcResp); err != nil {
+		t.Fatal(err)
+	}
+	if rpcResp.Result.Status.State != "completed" || len(rpcResp.Result.Artifacts) == 0 || rpcResp.Result.Artifacts[0].Parts[0].Text != "A2A 你好" {
+		t.Fatalf("A2A message/send 响应异常: %+v", rpcResp)
+	}
+
+	// tasks/get 查询刚完成的任务
+	getBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":"req-2","method":"tasks/get","params":{"id":%q}}`, rpcResp.Result.ID)
+	req2, _ := http.NewRequest(http.MethodPost, srv.URL+"/a2a", strings.NewReader(getBody))
+	req2.Header.Set("Authorization", "Bearer secret-token")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	var getResp struct {
+		Result struct {
+			ID     string `json:"id"`
+			Status struct {
+				State string `json:"state"`
+			} `json:"status"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&getResp); err != nil {
+		t.Fatal(err)
+	}
+	if getResp.Result.ID != rpcResp.Result.ID || getResp.Result.Status.State != "completed" {
+		t.Fatalf("tasks/get 结果异常: %+v", getResp)
+	}
+
+	// message/stream SSE
+	streamBody := `{"jsonrpc":"2.0","id":"req-3","method":"message/stream","params":{"message":{"role":"user","contextId":"ctx-2","parts":[{"kind":"text","text":"stream"}]}}}`
+	req3, _ := http.NewRequest(http.MethodPost, srv.URL+"/a2a", strings.NewReader(streamBody))
+	req3.Header.Set("Authorization", "Bearer secret-token")
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp3.Body.Close()
+	if !strings.Contains(resp3.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("message/stream 应返回 text/event-stream，得到 %q", resp3.Header.Get("Content-Type"))
+	}
+	rawSSE, _ := io.ReadAll(resp3.Body)
+	if !strings.Contains(string(rawSSE), "A2A 流式") || !strings.Contains(string(rawSSE), `"final":true`) {
+		t.Fatalf("message/stream SSE 内容缺失: %s", rawSSE)
 	}
 }

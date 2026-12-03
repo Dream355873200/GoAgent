@@ -166,6 +166,18 @@ func (c *combinedObserver) ToolContext(ctx context.Context) context.Context {
 	return ctx
 }
 
+func (c *combinedObserver) LLMContext(ctx context.Context, info *LLMCallInfo) context.Context {
+	if o, ok := c.base.(LLMContextObserver); ok {
+		ctx = o.LLMContext(ctx, info)
+	}
+	for _, ob := range c.border {
+		if o, ok := ob.(LLMContextObserver); ok {
+			ctx = o.LLMContext(ctx, info)
+		}
+	}
+	return ctx
+}
+
 // IntoContext 把 observer 注入 ctx：此后经 ResolveObserver 拿到的视图
 // 会把注入的 observer 与 base 合并广播。
 //

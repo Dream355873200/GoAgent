@@ -28,6 +28,7 @@ type Client struct {
 	mu              sync.RWMutex
 	name            string             // 配置名（工具名前缀；空则回落服务端自报名）
 	transport       Transport          // NewClient 给的传输（早期实现）
+	sdkClient       *sdk.Client        // Dial 建立的 SDK 客户端（用于动态管理 Roots）
 	session         *sdk.ClientSession // Dial 建立的 SDK 会话
 	tools           []ToolInfo
 	connected       bool

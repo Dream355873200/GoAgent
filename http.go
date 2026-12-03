@@ -144,6 +144,7 @@ type HTTPConfig struct {
 	Insecure        bool
 	Routes          map[string]func(http.ResponseWriter, *http.Request)
 	AGUI            *AGUIConfig
+	A2A             *A2AConfig    // 非空时自动挂载 /.well-known/agent-card.json 与 POST /a2a
 	ShutdownTimeout time.Duration // 优雅停机等待上限，默认 10 秒
 }
 
@@ -185,6 +186,12 @@ func buildHTTPHandler(app *App, hc HTTPConfig, loopbackOnly bool) http.Handler {
 	app.mu.Unlock()
 
 	mux := newHTTPMux(app)
+	if hc.A2A != nil {
+		a2aH := app.A2AHandler(*hc.A2A)
+		mux.Handle("GET /.well-known/agent-card.json", a2aH)
+		mux.Handle("GET /.well-known/agent.json", a2aH)
+		mux.Handle("POST /a2a", a2aH)
+	}
 	for pattern, handler := range cfg.httpRoutes {
 		mux.HandleFunc(pattern, handler)
 	}

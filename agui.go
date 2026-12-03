@@ -180,6 +180,54 @@ func (a *App) aguiParkTimeout() time.Duration {
 // 停车（机制本体在 frontend.go，剖面无关）。
 const aguiFrontendEvent = "goagent.frontend_tool"
 
+// AG-UI 状态与步骤内部自定义事件名：工具/宿主经 EmitStateSnapshot / EmitStateDelta /
+// EmitStepStart / EmitStepEnd 发射时，AG-UI 流自动提升为标准 STATE_SNAPSHOT /
+// STATE_DELTA / STEP_STARTED / STEP_FINISHED 帧；v1 流照常作为 custom 帧透传。
+const (
+	aguiStateSnapshotEvent = "goagent.state_snapshot"
+	aguiStateDeltaEvent    = "goagent.state_delta"
+	aguiStepStartedEvent   = "goagent.step_started"
+	aguiStepFinishedEvent  = "goagent.step_finished"
+)
+
+// EmitStateSnapshot 在当前运行中发出一条全量状态快照（AG-UI 流映射为 STATE_SNAPSHOT）。
+func EmitStateSnapshot(ctx context.Context, snapshot any) error {
+	return emitInRun(ctx, aguiStateSnapshotEvent, snapshot)
+}
+
+// EmitStateDelta 在当前运行中发出一条 RFC 6902 JSON Patch 增量状态更新（AG-UI 流映射为 STATE_DELTA）。
+func EmitStateDelta(ctx context.Context, patch []agui.JsonPatchOp) error {
+	return emitInRun(ctx, aguiStateDeltaEvent, patch)
+}
+
+// EmitStepStart 在当前运行中开启一个具名步骤（AG-UI 流映射为 STEP_STARTED）。
+func EmitStepStart(ctx context.Context, stepName string) error {
+	return emitInRun(ctx, aguiStepStartedEvent, map[string]string{"stepName": stepName})
+}
+
+// EmitStepEnd 在当前运行中结束一个具名步骤（AG-UI 流映射为 STEP_FINISHED）。
+func EmitStepEnd(ctx context.Context, stepName string) error {
+	return emitInRun(ctx, aguiStepFinishedEvent, map[string]string{"stepName": stepName})
+}
+
+type aguiStateKey struct{}
+
+// AGUIStateFromContext 返回 AG-UI RunAgentInput.State 的原始 JSON（非 AG-UI 请求或未携带时为空）。
+func AGUIStateFromContext(ctx context.Context) json.RawMessage {
+	if raw, ok := ctx.Value(aguiStateKey{}).(json.RawMessage); ok {
+		return raw
+	}
+	return nil
+}
+
+func withAGUIState(ctx context.Context, state json.RawMessage) context.Context {
+	if len(state) == 0 {
+		return ctx
+	}
+	cp := append(json.RawMessage(nil), state...)
+	return context.WithValue(ctx, aguiStateKey{}, cp)
+}
+
 // aguiFrontendTools 把 RunAgentInput.tools 转为本次运行的前端工具：模型调用
 // 时发停车信号，等待前端在下一次请求中以 tool 消息带回结果。
 func (a *App) aguiFrontendTools(thread string, tools []agui.Tool) ([]loop.ToolEntry, error) {
@@ -288,7 +336,7 @@ func serveAGUI(app *App, w http.ResponseWriter, r *http.Request) {
 	if ih := app.getInterruptHandler(); ih != nil {
 		unregister = ih.RegisterCause(in.ThreadID, cancelRun)
 	}
-	runCtx = withRunTools(withInputUID(withRunID(runCtx, kernelRunID), inputUID), frontTools)
+	runCtx = withAGUIState(withRunTools(withInputUID(withRunID(runCtx, kernelRunID), inputUID), frontTools), in.State)
 	var events <-chan Event
 	if mgr != nil {
 		events = app.RunSession(runCtx, in.ThreadID, input)
@@ -642,7 +690,8 @@ func aguiNewUserMessages(ctx context.Context, mgr *session.Manager, in agui.RunA
 	return parts, uid
 }
 
-// aguiContentText 取 user 消息内容中的文本：字符串，或内容块数组中的 text 块。
+// aguiContentText 取 user/tool 消息内容中的文本（及多模态块转内联标记）：
+// 字符串直接返回；内容块数组保留 text 块，并将 data 类型的 image 块转为内联图片标记。
 func aguiContentText(content any) string {
 	switch v := content.(type) {
 	case string:
@@ -650,9 +699,26 @@ func aguiContentText(content any) string {
 	case []any:
 		var parts []string
 		for _, p := range v {
-			if obj, ok := p.(map[string]any); ok && obj["type"] == "text" {
-				if s, ok := obj["text"].(string); ok {
+			obj, ok := p.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch obj["type"] {
+			case "text":
+				if s, ok := obj["text"].(string); ok && s != "" {
 					parts = append(parts, s)
+				}
+			case "image":
+				if src, ok := obj["source"].(map[string]any); ok && src["type"] == "data" {
+					val, _ := src["value"].(string)
+					mime, _ := src["mimeType"].(string)
+					if val != "" {
+						media := strings.TrimPrefix(strings.ToLower(mime), "image/")
+						if media == "" {
+							media = "png"
+						}
+						parts = append(parts, "[IMAGE "+media+" "+val+"]")
+					}
 				}
 			}
 		}
@@ -709,9 +775,10 @@ func aguiMessages(transcript []message.Message) []agui.Message {
 			out = append(out, am)
 		case message.RoleUser:
 			// 并行工具调用的结果可能被合并在同一条 RoleUser 消息的多个 tool_result 块中，
-			// 需要逐块展开为独立的 AG-UI tool 消息；同时保留同条消息里的普通文本。
+			// 需要逐块展开为独立的 AG-UI tool 消息；同时保留同条消息里的普通文本与多模态块。
 			var hasToolResult bool
 			var textParts []string
+			var mediaParts []map[string]any
 			for bi, b := range m.Content {
 				switch b.Type {
 				case "tool_result":
@@ -724,7 +791,11 @@ func aguiMessages(transcript []message.Message) []agui.Message {
 							tid = fmt.Sprintf("%s-%d", id, bi)
 						}
 					}
-					tm := agui.Message{ID: tid, Role: "tool", Content: b.Text, ToolCallID: b.ForToolUseID}
+					var content any = b.Text
+					if len(b.Blocks) > 0 {
+						content = aguiContentParts(b.Text, b.Blocks)
+					}
+					tm := agui.Message{ID: tid, Role: "tool", Content: content, ToolCallID: b.ForToolUseID}
 					if b.IsError {
 						tm.Error = b.Text
 					}
@@ -733,13 +804,34 @@ func aguiMessages(transcript []message.Message) []agui.Message {
 					if b.Text != "" {
 						textParts = append(textParts, b.Text)
 					}
+				case "image":
+					if part := aguiMediaPart("image", b.MediaType, b.Data); part != nil {
+						mediaParts = append(mediaParts, part)
+					}
+				case "document":
+					if part := aguiMediaPart("document", b.MediaType, b.Data); part != nil {
+						mediaParts = append(mediaParts, part)
+					}
+				case "audio":
+					if part := aguiMediaPart("audio", b.MediaType, b.Data); part != nil {
+						mediaParts = append(mediaParts, part)
+					}
 				}
 			}
-			if hasToolResult && len(textParts) == 0 {
+			if hasToolResult && len(textParts) == 0 && len(mediaParts) == 0 {
 				continue
 			}
 			text := strings.Join(textParts, "\n")
-			if text == "" {
+			if text == "" && len(mediaParts) == 0 {
+				continue
+			}
+			if len(mediaParts) > 0 {
+				parts := make([]map[string]any, 0, len(mediaParts)+1)
+				if text != "" {
+					parts = append(parts, map[string]any{"type": "text", "text": text})
+				}
+				parts = append(parts, mediaParts...)
+				out = append(out, agui.Message{ID: id, Role: "user", Content: parts})
 				continue
 			}
 			role := "user"
@@ -750,6 +842,61 @@ func aguiMessages(transcript []message.Message) []agui.Message {
 		}
 	}
 	return out
+}
+
+func aguiMediaPart(kind, mime, data string) map[string]any {
+	if data == "" {
+		return nil
+	}
+	if mime == "" {
+		switch kind {
+		case "image":
+			mime = "image/png"
+		case "audio":
+			mime = "audio/wav"
+		default:
+			mime = "application/octet-stream"
+		}
+	}
+	return map[string]any{
+		"type": kind,
+		"source": map[string]any{
+			"type":     "data",
+			"value":    data,
+			"mimeType": mime,
+		},
+	}
+}
+
+func aguiContentParts(text string, blocks []message.ContentBlock) any {
+	var parts []map[string]any
+	if text != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": text})
+	}
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			if b.Text != "" {
+				parts = append(parts, map[string]any{"type": "text", "text": b.Text})
+			}
+		case "image":
+			if p := aguiMediaPart("image", b.MediaType, b.Data); p != nil {
+				parts = append(parts, p)
+			}
+		case "document":
+			if p := aguiMediaPart("document", b.MediaType, b.Data); p != nil {
+				parts = append(parts, p)
+			}
+		case "audio":
+			if p := aguiMediaPart("audio", b.MediaType, b.Data); p != nil {
+				parts = append(parts, p)
+			}
+		}
+	}
+	if len(parts) == 0 {
+		return text
+	}
+	return parts
 }
 
 // aguiMapper 把一次 AG-UI 运行期间的会话日志条目映射为 AG-UI 事件，维护
@@ -960,6 +1107,38 @@ func (m *aguiMapper) mapEvent(ev Event) []agui.Event {
 		out = append(out, m.closePath("")...)
 		out = append(out, custom("goagent.queueRun", map[string]any{"text": ev.Text}))
 	case EventCustom:
+		switch ev.CustomName {
+		case aguiStateSnapshotEvent:
+			var snap any = map[string]any{}
+			if len(ev.CustomValue) > 0 {
+				var decoded any
+				if json.Unmarshal(ev.CustomValue, &decoded) == nil && decoded != nil {
+					snap = decoded
+				}
+			}
+			out = append(out, agui.Event{Type: agui.TypeStateSnapshot, Snapshot: snap, SubagentRunID: path})
+			return out
+		case aguiStateDeltaEvent:
+			var patch []agui.JsonPatchOp
+			if len(ev.CustomValue) > 0 {
+				_ = json.Unmarshal(ev.CustomValue, &patch)
+			}
+			out = append(out, agui.Event{Type: agui.TypeStateDelta, StateDelta: patch, SubagentRunID: path})
+			return out
+		case aguiStepStartedEvent, aguiStepFinishedEvent:
+			var payload struct {
+				StepName string `json:"stepName"`
+			}
+			_ = json.Unmarshal(ev.CustomValue, &payload)
+			if payload.StepName != "" {
+				typ := agui.TypeStepStarted
+				if ev.CustomName == aguiStepFinishedEvent {
+					typ = agui.TypeStepFinished
+				}
+				out = append(out, agui.Event{Type: typ, StepName: payload.StepName, SubagentRunID: path})
+				return out
+			}
+		}
 		var v any = map[string]any{}
 		if len(ev.CustomValue) > 0 {
 			var decoded any
@@ -1014,10 +1193,13 @@ func (m *aguiMapper) mapSubagentProgress(ev Event) []agui.Event {
 func serveAGUICapabilities(app *App, w http.ResponseWriter) {
 	_, hitl := app.getApprover().(*PermissionHandler)
 	hasAsk := app.getAskUserHandler() != nil
+	hasSession := app.Sessions() != nil
+	hasMemory := app.config.memoryDir != ""
 	caps := agui.AgentCapabilities{
 		Identity:       &agui.IdentityCapabilities{Name: "goagent", Type: "goagent", Version: clientVersionString},
-		Transport:      &agui.TransportCapabilities{Streaming: true, Resumable: false},
+		Transport:      &agui.TransportCapabilities{Streaming: true, Resumable: true},
 		Tools:          &agui.ToolsCapabilities{Supported: true, ParallelCalls: true, ClientProvided: true},
+		State:          &agui.StateCapabilities{Snapshots: true, Deltas: true, Memory: hasMemory, PersistentState: hasSession},
 		MultiAgent:     &agui.MultiAgentCapabilities{Supported: true, Delegation: true, Handoffs: false},
 		Reasoning:      &agui.ReasoningCapabilities{Supported: true, Streaming: true, Encrypted: false},
 		HumanInTheLoop: &agui.HumanInTheLoopCapabilities{Supported: hitl || hasAsk, Approvals: hitl, Interrupts: true, ApproveWithEdits: hitl},
