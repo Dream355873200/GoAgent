@@ -25,6 +25,20 @@ type Provider interface {
 	Capabilities() Capabilities
 }
 
+// ResponseFormat 指定结构化输出格式（JSON Object / JSON Schema）。
+type ResponseFormat struct {
+	// Type 取值 "json_object" 或 "json_schema"。
+	Type string `json:"type"`
+	// Name 是 JSON Schema 名称（OpenAI json_schema 必填，空时默认 "response"）。
+	Name string `json:"name,omitempty"`
+	// Description 是格式说明（可选）。
+	Description string `json:"description,omitempty"`
+	// Schema 是 JSON Schema 对象（map[string]any 或结构体）。
+	Schema map[string]any `json:"schema,omitempty"`
+	// Strict 为 true 时要求模型严格遵循 schema（OpenAI / Anthropic 支持）。
+	Strict bool `json:"strict,omitempty"`
+}
+
 // Request 是发送给 LLM 的请求。
 type Request struct {
 	Messages     []message.Message `json:"messages"`
@@ -34,10 +48,16 @@ type Request struct {
 	MaxTokens    int               `json:"max_tokens,omitempty"`
 	Model        string            `json:"model,omitempty"`
 	Thinking     *ThinkingConfig   `json:"thinking,omitempty"` // Extended Thinking 配置（Anthropic 风格）
-	// ReasoningEffort 是思考强度档位（OpenAI 风格）：
-	//   "off" = 关闭思考；"low"/"medium"/"high" = 强度档位；空 = 不干预（跟随默认）。
-	// OpenAI 兼容实现将其映射为请求体的 reasoning_effort 字段（off → "none"）。
+	// ReasoningEffort 是思考强度档位（OpenAI/Anthropic/Gemini 统一档位）：
+	//   "off" = 关闭思考；"low"/"medium"/"high"/"max" = 强度档位；空 = 不干预（跟随默认）。
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	// ResponseFormat 约束模型输出结构化 JSON（Structured Outputs）。
+	ResponseFormat *ResponseFormat `json:"response_format,omitempty"`
+	// PromptCacheKey / PromptCacheRetention 用于 OpenAI 等支持按 key 路由和延长留存（如 "24h"）的缓存。
+	PromptCacheKey       string `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention string `json:"prompt_cache_retention,omitempty"`
+	// PreviousResponseID 用于 OpenAI Responses API 串联有状态响应（可选）。
+	PreviousResponseID string `json:"previous_response_id,omitempty"`
 }
 
 // SystemBlock 是 system prompt 的一个段（用于 prompt caching）。
@@ -58,10 +78,12 @@ type CacheControl struct {
 
 // ThinkingConfig 是 Extended Thinking 的请求参数。
 type ThinkingConfig struct {
-	// Type 固定为 "enabled"。
+	// Type 取值 "enabled" / "adaptive" / "disabled"。
 	Type string `json:"type"`
-	// BudgetTokens 是 thinking 的 token 预算。
-	BudgetTokens int `json:"budget_tokens"`
+	// BudgetTokens 是 thinking 的 token 预算（Type=="enabled" 时有效）。
+	BudgetTokens int `json:"budget_tokens,omitempty"`
+	// Interleaved 为 true 时启用工具调用间交错思考（Anthropic interleaved-thinking）。
+	Interleaved bool `json:"interleaved,omitempty"`
 }
 
 // ToolDefinition 是发送给 LLM 的工具 JSON Schema 描述。
@@ -69,6 +91,8 @@ type ToolDefinition struct {
 	Name         string        `json:"name"`
 	Description  string        `json:"description"`
 	InputSchema  any           `json:"input_schema"`
+	Strict       bool          `json:"strict,omitempty"`        // 严格入参 Schema 校验（OpenAI/Anthropic）
+	DeferLoading bool          `json:"defer_loading,omitempty"` // 延迟加载标记（Anthropic tool search）
 	CacheControl *CacheControl `json:"cache_control,omitempty"` // 工具级缓存控制
 }
 
@@ -139,6 +163,7 @@ type Usage struct {
 	OutputTokens      int `json:"output_tokens"`
 	CacheReadTokens   int `json:"cache_read_input_tokens,omitempty"`
 	CacheCreateTokens int `json:"cache_creation_input_tokens,omitempty"`
+	ReasoningTokens   int `json:"reasoning_tokens,omitempty"`
 }
 
 // ContextTokens 返回本次请求占用的上下文大小（含缓存读写部分）。
@@ -161,6 +186,7 @@ func MergeUsage(a, b *Usage) *Usage {
 	m.OutputTokens = max(m.OutputTokens, b.OutputTokens)
 	m.CacheReadTokens = max(m.CacheReadTokens, b.CacheReadTokens)
 	m.CacheCreateTokens = max(m.CacheCreateTokens, b.CacheCreateTokens)
+	m.ReasoningTokens = max(m.ReasoningTokens, b.ReasoningTokens)
 	return &m
 }
 
@@ -185,6 +211,12 @@ type ModelSwitcher interface {
 // （nil 表示该模型无思考档位旋钮）。HTTP GET /thinking 优先通过该接口查询，不再硬编码绑定单个 Provider。
 type ThinkingLevelsProvider interface {
 	ThinkingLevels(modelID string) []string
+}
+
+// TokenCounter 是可选接口，Provider 实现后提供服务端精确 token 计数（如 Anthropic
+// messages.count_tokens、Gemini Models.CountTokens），替代客户端启发式估算。
+type TokenCounter interface {
+	CountTokens(ctx context.Context, req *Request) (int, error)
 }
 
 // PromptTooLongError is returned when the API rejects a request due to context size.

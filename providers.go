@@ -1,10 +1,12 @@
 package goagent
 
 import (
+	"context"
 	"os"
 
 	"github.com/Dream355873200/GoAgent/provider"
 	"github.com/Dream355873200/GoAgent/provider/anthropic"
+	"github.com/Dream355873200/GoAgent/provider/gemini"
 	"github.com/Dream355873200/GoAgent/provider/openai"
 )
 
@@ -75,6 +77,28 @@ func WithAnthropic() Option {
 	}
 }
 
+// WithGemini 使用 Google Gemini API 作为 Provider（从环境变量 GEMINI_API_KEY/GOOGLE_API_KEY 与 GEMINI_MODEL 读取）。
+func WithGemini() Option {
+	model := os.Getenv("GEMINI_MODEL")
+	if model == "" {
+		model = gemini.DefaultModel
+	}
+	apiKey := os.Getenv("GEMINI_API_KEY")
+	if apiKey == "" {
+		apiKey = os.Getenv("GOOGLE_API_KEY")
+	}
+	return ProviderConfig{
+		Type:   "gemini",
+		Model:  model,
+		APIKey: apiKey,
+	}
+}
+
+// Gemini 创建一个 Google Gemini provider。
+func Gemini(ctx context.Context, cfg gemini.Config) (provider.Provider, error) {
+	return gemini.New(ctx, cfg)
+}
+
 // ---------------------------------------------------------------------------
 // 低层 Provider 工厂（需要精细控制时使用）
 // ---------------------------------------------------------------------------
@@ -124,6 +148,27 @@ func BuildProvider(cfg ProviderConfig) provider.Provider {
 			opts = append(opts, anthropic.WithBaseURL(cfg.BaseURL))
 		}
 		return anthropic.New(cfg.APIKey, opts...)
+	case "gemini":
+		p, err := gemini.New(context.Background(), gemini.Config{
+			APIKey:          cfg.APIKey,
+			Model:           cfg.Model,
+			BaseURL:         cfg.BaseURL,
+			ContextWindow:   cfg.ContextWindow,
+			MaxOutputTokens: cfg.MaxOutputTokens,
+		})
+		if err != nil {
+			panic("goagent: BuildProvider(gemini): " + err.Error())
+		}
+		return p
+	case "openai-responses":
+		return openai.New(openai.Config{
+			APIKey:          cfg.APIKey,
+			BaseURL:         cfg.BaseURL,
+			Model:           cfg.Model,
+			ContextWindow:   cfg.ContextWindow,
+			MaxOutputTokens: cfg.MaxOutputTokens,
+			UseResponsesAPI: true,
+		})
 	default: // "openai" 及其他兼容 API
 		return openai.New(openai.Config{
 			APIKey:          cfg.APIKey,

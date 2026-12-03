@@ -32,11 +32,13 @@ import (
 	"github.com/Dream355873200/GoAgent/provider"
 )
 
-// Provider 实现 provider.Provider，对接 Anthropic Claude API。
+// Provider 实现 provider.Provider，对接 Anthropic Claude API（含 Bedrock / Vertex）。
 type Provider struct {
 	client     anthropic.Client
-	baseURL    string       // 可选，自定义 API 地址
-	httpClient *http.Client // 可选，自定义 HTTP 客户端
+	baseURL    string                 // 可选，自定义 API 地址
+	httpClient *http.Client           // 可选，自定义 HTTP 客户端
+	extraOpts  []option.RequestOption // 可选 SDK 请求选项（如 bedrock/vertex 认证与 beta 头）
+	context1M  bool                   // 启用 1M 长上下文 beta 头
 
 	mu    sync.RWMutex // 保护 model：SetModel 可与进行中的请求并发
 	model string
@@ -67,6 +69,21 @@ func WithHTTPClient(c *http.Client) Option {
 	}
 }
 
+// WithRequestOptions 透传官方 anthropic-sdk-go 的底层 RequestOption（如 bedrock.WithLoadDefaultConfig /
+// vertex.WithGoogleAuth / 自定义 beta 头）。
+func WithRequestOptions(opts ...option.RequestOption) Option {
+	return func(p *Provider) {
+		p.extraOpts = append(p.extraOpts, opts...)
+	}
+}
+
+// WithContext1M 启用 Anthropic 1M 上下文窗口能力（附加 context-1m beta 头并上报 1M 窗口大小）。
+func WithContext1M() Option {
+	return func(p *Provider) {
+		p.context1M = true
+	}
+}
+
 // New 创建 Anthropic Provider。
 func New(apiKey string, opts ...Option) *Provider {
 	p := &Provider{
@@ -77,8 +94,9 @@ func New(apiKey string, opts ...Option) *Provider {
 	}
 
 	// 构建 SDK client options。
-	clientOpts := []option.RequestOption{
-		option.WithAPIKey(apiKey),
+	var clientOpts []option.RequestOption
+	if apiKey != "" {
+		clientOpts = append(clientOpts, option.WithAPIKey(apiKey))
 	}
 	if p.baseURL != "" {
 		clientOpts = append(clientOpts, option.WithBaseURL(p.baseURL))
@@ -86,6 +104,7 @@ func New(apiKey string, opts ...Option) *Provider {
 	if p.httpClient != nil {
 		clientOpts = append(clientOpts, option.WithHTTPClient(p.httpClient))
 	}
+	clientOpts = append(clientOpts, p.extraOpts...)
 	p.client = anthropic.NewClient(clientOpts...)
 
 	return p
@@ -96,13 +115,13 @@ func New(apiKey string, opts ...Option) *Provider {
 // 请求阶段的失败（HTTP 错误、连接失败，已经过 SDK 自带重试）同步返回，调用方
 // 据错误类型决定等待重试、切换后备模型或压缩；流开始后的失败经 EventError 下发。
 func (p *Provider) Stream(ctx context.Context, req *provider.Request) (<-chan provider.StreamEvent, error) {
-	params, err := p.buildParams(req)
+	params, reqOpts, err := p.buildParamsWithOpts(req)
 	if err != nil {
 		return nil, fmt.Errorf("anthropic: 构建请求参数失败: %w", err)
 	}
 
 	// NewStreaming 同步完成 HTTP 请求，返回时 Err 非空即表示流尚未开始。
-	stream := p.client.Messages.NewStreaming(ctx, params)
+	stream := p.client.Messages.NewStreaming(ctx, params, reqOpts...)
 	if err := stream.Err(); err != nil {
 		stream.Close()
 		return nil, classifyError(err)
@@ -297,12 +316,12 @@ func consumeStream(stream *ssestream.Stream[anthropic.MessageStreamEventUnion], 
 // Complete 非流式调用，阻塞等待完整响应。
 // 用于 autocompact 摘要等不需要流式的场景。
 func (p *Provider) Complete(ctx context.Context, req *provider.Request) (*provider.Response, error) {
-	params, err := p.buildParams(req)
+	params, reqOpts, err := p.buildParamsWithOpts(req)
 	if err != nil {
 		return nil, fmt.Errorf("anthropic: 构建请求参数失败: %w", err)
 	}
 
-	resp, err := p.client.Messages.New(ctx, params)
+	resp, err := p.client.Messages.New(ctx, params, reqOpts...)
 	if err != nil {
 		return nil, classifyError(err)
 	}
@@ -323,13 +342,51 @@ func (p *Provider) Complete(ctx context.Context, req *provider.Request) (*provid
 	}, nil
 }
 
-// Capabilities 返回当前模型的能力描述。
-func (p *Provider) Capabilities() provider.Capabilities {
-	return capabilitiesFor(p.currentModel())
+// CountTokens 实现 provider.TokenCounter：调用 Anthropic messages.count_tokens 获取精确输入 token 数。
+func (p *Provider) CountTokens(ctx context.Context, req *provider.Request) (int, error) {
+	model := req.Model
+	if model == "" {
+		model = p.currentModel()
+	}
+	params := anthropic.MessageCountTokensParams{
+		Model:    anthropic.Model(model),
+		Messages: convertMessages(req.Messages),
+	}
+	if len(req.SystemBlocks) > 0 {
+		params.System = anthropic.MessageCountTokensParamsSystemUnion{OfTextBlockArray: convertSystemBlocks(req.SystemBlocks)}
+	} else if req.SystemPrompt != "" {
+		params.System = anthropic.MessageCountTokensParamsSystemUnion{OfString: param.NewOpt(req.SystemPrompt)}
+	}
+	if len(req.Tools) > 0 {
+		for _, t := range convertToolDefs(req.Tools) {
+			if t.OfTool != nil {
+				params.Tools = append(params.Tools, anthropic.MessageCountTokensToolUnionParam{OfTool: t.OfTool})
+			}
+		}
+	}
+	res, err := p.client.Messages.CountTokens(ctx, params)
+	if err != nil {
+		return 0, classifyError(err)
+	}
+	return int(res.InputTokens), nil
 }
 
-// Ensure Provider implements the interface.
-var _ provider.Provider = (*Provider)(nil)
+// Capabilities 返回当前模型的能力描述。
+func (p *Provider) Capabilities() provider.Capabilities {
+	caps := capabilitiesFor(p.currentModel())
+	if p.context1M && caps.ContextWindow < 1_000_000 {
+		caps.ContextWindow = 1_000_000
+	}
+	return caps
+}
+
+// Ensure Provider implements the interfaces.
+var (
+	_ provider.Provider               = (*Provider)(nil)
+	_ provider.ModelSwitcher          = (*Provider)(nil)
+	_ provider.ThinkingLevelsProvider = (*Provider)(nil)
+	_ provider.TokenCounter           = (*Provider)(nil)
+)
 
 // SetModel 动态切换当前使用的模型（实现 provider.ModelSwitcher 接口）。
 func (p *Provider) SetModel(modelID string) {
@@ -349,8 +406,14 @@ func (p *Provider) currentModel() string {
 // thinkingHeadroom 是 max_tokens 不足以容纳思考预算时，为正文额外预留的 token 数。
 const thinkingHeadroom = 4096
 
-// buildParams 将 provider.Request 转换为 SDK 的 MessageNewParams。
+// buildParams 将 provider.Request 转换为 SDK 的 MessageNewParams（测试便捷入口）。
 func (p *Provider) buildParams(req *provider.Request) (anthropic.MessageNewParams, error) {
+	params, _, err := p.buildParamsWithOpts(req)
+	return params, err
+}
+
+// buildParamsWithOpts 将 provider.Request 转换为 SDK 的 MessageNewParams 与附加 beta 请求头。
+func (p *Provider) buildParamsWithOpts(req *provider.Request) (anthropic.MessageNewParams, []option.RequestOption, error) {
 	model := req.Model
 	if model == "" {
 		model = p.currentModel()
@@ -375,26 +438,81 @@ func (p *Provider) buildParams(req *provider.Request) (anthropic.MessageNewParam
 		}
 	}
 
-	// Tools。
+	// Tools（支持 Strict 与 DeferLoading）。
 	if len(req.Tools) > 0 {
 		params.Tools = convertToolDefs(req.Tools)
 	}
 
-	// Extended Thinking。
-	// 显式 ThinkingConfig 优先；否则 ReasoningEffort 档位映射为思考预算
-	// （low=8k / medium=16k / high=32k，off=不启用思考）。
-	if budget := thinkingBudget(req); budget > 0 {
+	var betas []string
+	if p.context1M {
+		betas = append(betas, "context-1m-2025-08-07")
+	}
+
+	// Extended / Adaptive Thinking 与 OutputConfig.Effort。
+	switch {
+	case req.Thinking != nil && req.Thinking.Type == "adaptive":
 		params.Thinking = anthropic.ThinkingConfigParamUnion{
-			OfEnabled: &anthropic.ThinkingConfigEnabledParam{BudgetTokens: budget},
+			OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{},
 		}
-		// API 要求 max_tokens > budget_tokens，否则直接 400。
-		if maxTokens <= budget {
-			maxTokens = budget + thinkingHeadroom
+		if effort := mapOutputEffort(req.ReasoningEffort); effort != "" {
+			params.OutputConfig.Effort = effort
+		}
+	case req.Thinking != nil && req.Thinking.Type == "disabled":
+		params.Thinking = anthropic.ThinkingConfigParamUnion{
+			OfDisabled: &anthropic.ThinkingConfigDisabledParam{},
+		}
+	case req.ReasoningEffort == "max":
+		// "max" 档位优先走 Adaptive Thinking + output_config.effort="max"。
+		params.Thinking = anthropic.ThinkingConfigParamUnion{
+			OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{},
+		}
+		params.OutputConfig.Effort = anthropic.OutputConfigEffortMax
+	default:
+		if budget := thinkingBudget(req); budget > 0 {
+			params.Thinking = anthropic.ThinkingConfigParamUnion{
+				OfEnabled: &anthropic.ThinkingConfigEnabledParam{BudgetTokens: budget},
+			}
+			// API 要求 max_tokens > budget_tokens，否则直接 400。
+			if maxTokens <= budget {
+				maxTokens = budget + thinkingHeadroom
+			}
 		}
 	}
+	if req.Thinking != nil && req.Thinking.Interleaved {
+		betas = append(betas, "interleaved-thinking-2025-05-14")
+	}
+
+	// Structured Outputs（JSON Schema）。
+	if rf := req.ResponseFormat; rf != nil && rf.Type == "json_schema" && len(rf.Schema) > 0 {
+		params.OutputConfig.Format = anthropic.JSONOutputFormatParam{
+			Schema: rf.Schema,
+		}
+	}
+
 	params.MaxTokens = maxTokens
 
-	return params, nil
+	var reqOpts []option.RequestOption
+	if len(betas) > 0 {
+		reqOpts = append(reqOpts, option.WithHeader("anthropic-beta", strings.Join(betas, ",")))
+	}
+	return params, reqOpts, nil
+}
+
+func mapOutputEffort(level string) anthropic.OutputConfigEffort {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "low":
+		return anthropic.OutputConfigEffortLow
+	case "medium":
+		return anthropic.OutputConfigEffortMedium
+	case "high":
+		return anthropic.OutputConfigEffortHigh
+	case "xhigh":
+		return anthropic.OutputConfigEffortXhigh
+	case "max":
+		return anthropic.OutputConfigEffortMax
+	default:
+		return ""
+	}
 }
 
 // thinkingBudget 返回本次请求的思考预算，0 表示不启用思考。
@@ -500,6 +618,22 @@ func convertMessages(msgs []message.Message) []anthropic.MessageParam {
 					})
 					ok = true
 				}
+
+			case "document":
+				// 原生文档块：PDF 走 Base64PDFSourceParam，纯文本走 PlainTextSourceParam。
+				if cb.Data != "" && (cb.MediaType == "" || cb.MediaType == "application/pdf") {
+					block = anthropic.NewDocumentBlock(anthropic.Base64PDFSourceParam{Data: cb.Data})
+					if cb.Title != "" && block.OfDocument != nil {
+						block.OfDocument.Title = param.NewOpt(cb.Title)
+					}
+					ok = true
+				} else if cb.Text != "" {
+					block = anthropic.NewDocumentBlock(anthropic.PlainTextSourceParam{Data: cb.Text})
+					if cb.Title != "" && block.OfDocument != nil {
+						block.OfDocument.Title = param.NewOpt(cb.Title)
+					}
+					ok = true
+				}
 			}
 			if !ok {
 				continue
@@ -568,6 +702,12 @@ func convertToolDefs(tools []provider.ToolDefinition) []anthropic.ToolUnionParam
 			Name:        t.Name,
 			Description: param.Opt[string]{Value: t.Description},
 			InputSchema: schema,
+		}
+		if t.Strict {
+			tp.Strict = param.NewOpt(true)
+		}
+		if t.DeferLoading {
+			tp.DeferLoading = param.NewOpt(true)
 		}
 		if t.CacheControl != nil {
 			tp.CacheControl = cacheControlParam(t.CacheControl)
@@ -808,7 +948,7 @@ func (p *Provider) ThinkingLevels(modelID string) []string {
 	if !capabilitiesFor(modelID).SupportsThinking {
 		return nil
 	}
-	return []string{"off", "low", "medium", "high"}
+	return []string{"off", "low", "medium", "high", "max"}
 }
 
 // capabilitiesFor 容错查找模型能力：精确匹配 → 去掉平台前缀与版本/日期后缀后

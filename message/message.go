@@ -45,7 +45,7 @@ type Message struct {
 
 // ContentBlock 是消息中的一段内容。
 type ContentBlock struct {
-	Type string `json:"type"` // "text", "tool_use", "tool_result", "image", "thinking"
+	Type string `json:"type"` // "text", "tool_use", "tool_result", "image", "document", "audio", "thinking", "redacted_thinking", "citation"
 
 	// 文本内容
 	Text string `json:"text,omitempty"`
@@ -56,18 +56,22 @@ type ContentBlock struct {
 	Input     json.RawMessage `json:"input,omitempty"`
 
 	// 工具结果
-	ForToolUseID string `json:"tool_use_id,omitempty"`
-	IsError      bool   `json:"is_error,omitempty"`
+	ForToolUseID string         `json:"tool_use_id,omitempty"`
+	IsError      bool           `json:"is_error,omitempty"`
+	// Blocks 可选嵌套多模态工具结果（如多张图片/文档），优先于 [IMAGE ...] 文本标记兼容路径。
+	Blocks []ContentBlock `json:"blocks,omitempty"`
 
-	// 图片内容
+	// 多模态数据（image / document / audio）
 	MediaType string `json:"media_type,omitempty"`
 	Data      string `json:"data,omitempty"`
+	Title     string `json:"title,omitempty"`
+	URL       string `json:"url,omitempty"`
 	Source    any    `json:"source,omitempty"`
 
 	// Thinking 内容（模型的推理过程）
 	Thinking string `json:"thinking,omitempty"`
 	// Signature 是 thinking 块的签名。Anthropic 要求回传 thinking 块时附带
-	// 原始签名，缺失会被 API 拒绝。redacted_thinking 块的密文存放在 Data。
+	// 原始签名，缺失会被 API 拒绝。redacted_thinking / OpenAI encrypted reasoning 密文存放在 Data。
 	Signature string `json:"signature,omitempty"`
 
 	// CacheTTL 可选块级 Prompt Cache 标记（仅模型视图生效不落盘："ephemeral" / "5m" / "1h"）。

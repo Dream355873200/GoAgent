@@ -52,6 +52,11 @@ type Config struct {
 	// 官方 OpenAI 流式只有带上它才返回用量；个别不认识该字段而报错的后端可关闭。
 	DisableStreamUsage bool
 
+	// UseResponsesAPI 为 true 时改用 OpenAI Responses API（POST {BaseURL}/responses），
+	// 支持 previous_response_id、加密推理项回传、reasoning.summary 流式输出、
+	// text.format 结构化输出与工具调用完成即派发。
+	UseResponsesAPI bool
+
 	// ExtraBody 原样合并进每个 chat/completions 请求体（浅合并，ExtraBody 优先）。
 	// 逃生舱：各后端的私有参数（如某些网关的思考开关）无需改库即可透传。
 	ExtraBody map[string]any
@@ -142,16 +147,19 @@ func envDuration(key string, def time.Duration) time.Duration {
 
 // chatRequest 是 OpenAI Chat Completions API 的请求体。
 type chatRequest struct {
-	Model               string         `json:"model"`
-	Messages            []chatMessage  `json:"messages"`
-	Tools               []chatTool     `json:"tools,omitempty"`
-	MaxTokens           int            `json:"max_tokens,omitempty"`
-	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
-	Stream              bool           `json:"stream"`
-	StreamOptions       *streamOptions `json:"stream_options,omitempty"` // 仅流式请求可带，非流式带上会被官方 API 拒绝
-	Temperature         *float64       `json:"temperature,omitempty"`
-	ReasoningEffort     string         `json:"reasoning_effort,omitempty"` // 思考强度（按模型家族翻译，见 thinking.go）
-	EnableThinking      *bool          `json:"enable_thinking,omitempty"`  // 开关型模型（GLM/Qwen）的思考开关
+	Model                string         `json:"model"`
+	Messages             []chatMessage  `json:"messages"`
+	Tools                []chatTool     `json:"tools,omitempty"`
+	MaxTokens            int            `json:"max_tokens,omitempty"`
+	MaxCompletionTokens  int            `json:"max_completion_tokens,omitempty"`
+	Stream               bool           `json:"stream"`
+	StreamOptions        *streamOptions `json:"stream_options,omitempty"` // 仅流式请求可带，非流式带上会被官方 API 拒绝
+	Temperature          *float64       `json:"temperature,omitempty"`
+	ReasoningEffort      string         `json:"reasoning_effort,omitempty"` // 思考强度（按模型家族翻译，见 thinking.go）
+	EnableThinking       *bool          `json:"enable_thinking,omitempty"`  // 开关型模型（GLM/Qwen）的思考开关
+	ResponseFormat       any            `json:"response_format,omitempty"`
+	PromptCacheKey       string         `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention string         `json:"prompt_cache_retention,omitempty"`
 
 	// imgFormat 是组装本请求图片时使用的编码记忆值，供图片 4xx 自适应判断。
 	imgFormat string
@@ -192,6 +200,7 @@ type chatFunction struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
 	Parameters  any    `json:"parameters"`
+	Strict      *bool  `json:"strict,omitempty"`
 }
 
 // chatToolCall 是助手发起的工具调用。
@@ -231,6 +240,9 @@ type chatUsage struct {
 	PromptTokensDetails *struct {
 		CachedTokens int `json:"cached_tokens"`
 	} `json:"prompt_tokens_details,omitempty"`
+	CompletionTokensDetails *struct {
+		ReasoningTokens int `json:"reasoning_tokens"`
+	} `json:"completion_tokens_details,omitempty"`
 }
 
 // cacheRead 提取缓存命中的输入 token 数（无字段时为 0）。
@@ -244,10 +256,15 @@ func (u *chatUsage) cacheRead() int {
 // toUsage 归一到 provider.Usage 口径：prompt_tokens 含缓存命中部分，InputTokens 需扣除。
 func (u *chatUsage) toUsage() provider.Usage {
 	cached := u.cacheRead()
+	reasoning := 0
+	if u != nil && u.CompletionTokensDetails != nil {
+		reasoning = u.CompletionTokensDetails.ReasoningTokens
+	}
 	return provider.Usage{
 		InputTokens:     max(u.PromptTokens-cached, 0),
 		OutputTokens:    u.CompletionTokens,
 		CacheReadTokens: cached,
+		ReasoningTokens: reasoning,
 	}
 }
 
@@ -395,6 +412,9 @@ func dumpFailedRequest(jsonBody []byte) {
 
 // Stream 实现流式 API 调用。
 func (p *Provider) Stream(ctx context.Context, req *provider.Request) (<-chan provider.StreamEvent, error) {
+	if p.config.UseResponsesAPI {
+		return p.streamResponses(ctx, req)
+	}
 	resp, err := p.sendChat(ctx, req, true)
 	if err != nil {
 		return nil, err
@@ -408,6 +428,9 @@ func (p *Provider) Stream(ctx context.Context, req *provider.Request) (<-chan pr
 
 // Complete 实现非流式 API 调用。
 func (p *Provider) Complete(ctx context.Context, req *provider.Request) (*provider.Response, error) {
+	if p.config.UseResponsesAPI {
+		return p.completeResponses(ctx, req)
+	}
 	resp, err := p.sendChat(ctx, req, false)
 	if err != nil {
 		return nil, err
@@ -502,22 +525,64 @@ func (p *Provider) buildChatRequest(req *provider.Request, stream bool) chatRequ
 	if !p.thinkingKnobDisabled(model) {
 		cr.ReasoningEffort, cr.EnableThinking = resolveThinking(model, req.ReasoningEffort)
 	}
+	if req.PromptCacheKey != "" {
+		cr.PromptCacheKey = req.PromptCacheKey
+	}
+	if req.PromptCacheRetention != "" {
+		cr.PromptCacheRetention = req.PromptCacheRetention
+	}
+	if rf := req.ResponseFormat; rf != nil {
+		cr.ResponseFormat = buildChatResponseFormat(rf)
+	}
 
 	// 转换工具定义（仅在未禁用工具时）。
 	if len(req.Tools) > 0 && !disableTools {
 		for _, t := range req.Tools {
+			fn := chatFunction{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.InputSchema,
+			}
+			if t.Strict {
+				v := true
+				fn.Strict = &v
+			}
 			cr.Tools = append(cr.Tools, chatTool{
-				Type: "function",
-				Function: chatFunction{
-					Name:        t.Name,
-					Description: t.Description,
-					Parameters:  t.InputSchema,
-				},
+				Type:     "function",
+				Function: fn,
 			})
 		}
 	}
 
 	return cr
+}
+
+func buildChatResponseFormat(rf *provider.ResponseFormat) any {
+	switch rf.Type {
+	case "json_object":
+		return map[string]any{"type": "json_object"}
+	case "json_schema":
+		name := rf.Name
+		if name == "" {
+			name = "response"
+		}
+		js := map[string]any{
+			"name":   name,
+			"schema": rf.Schema,
+		}
+		if rf.Description != "" {
+			js["description"] = rf.Description
+		}
+		if rf.Strict {
+			js["strict"] = true
+		}
+		return map[string]any{
+			"type":        "json_schema",
+			"json_schema": js,
+		}
+	default:
+		return nil
+	}
 }
 
 // handleHTTPError 处理非 200 HTTP 响应。

@@ -74,3 +74,48 @@ func TestHistoryCacheBreakpointAndTTL(t *testing.T) {
 		t.Fatalf("历史消息末尾块应自动挂载 cache_control 断点: %s", string(lastMsgRaw))
 	}
 }
+
+func TestAdaptiveThinkingStructuredOutputPDFAndToolFlags(t *testing.T) {
+	p := New("test-key", WithModel("claude-sonnet-4-6"), WithContext1M())
+	if p.Capabilities().ContextWindow != 1_000_000 {
+		t.Fatalf("WithContext1M 应上报 1M 窗口, got %d", p.Capabilities().ContextWindow)
+	}
+	req := &provider.Request{
+		Thinking:        &provider.ThinkingConfig{Type: "adaptive", Interleaved: true},
+		ReasoningEffort: "max",
+		ResponseFormat: &provider.ResponseFormat{
+			Type:   "json_schema",
+			Schema: map[string]any{"type": "object", "properties": map[string]any{"ok": map[string]any{"type": "boolean"}}},
+		},
+		Tools: []provider.ToolDefinition{{
+			Name:         "search",
+			Description:  "search",
+			InputSchema:  map[string]any{"type": "object"},
+			Strict:       true,
+			DeferLoading: true,
+		}},
+		Messages: []message.Message{{
+			Role: message.RoleUser,
+			Content: []message.ContentBlock{
+				{Type: "document", MediaType: "application/pdf", Title: "spec.pdf", Data: base64.StdEncoding.EncodeToString([]byte("%PDF-1.4"))},
+			},
+		}},
+	}
+	params, reqOpts, err := p.buildParamsWithOpts(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reqOpts) == 0 {
+		t.Fatal("应附加 anthropic-beta 请求头（context-1m + interleaved-thinking）")
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	for _, want := range []string{`"type":"adaptive"`, `"effort":"max"`, `"type":"json_schema"`, `"strict":true`, `"defer_loading":true`, `"type":"document"`, `"media_type":"application/pdf"`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("序列化请求缺少 %s:\n%s", want, s)
+		}
+	}
+}
