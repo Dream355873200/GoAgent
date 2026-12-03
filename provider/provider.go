@@ -179,6 +179,12 @@ type ModelSwitcher interface {
 	SetModel(modelID string)
 }
 
+// ThinkingLevelsProvider 是可选接口，Provider 实现后按指定模型返回支持的思考强度档位列表
+// （nil 表示该模型无思考档位旋钮）。HTTP GET /thinking 优先通过该接口查询，不再硬编码绑定单个 Provider。
+type ThinkingLevelsProvider interface {
+	ThinkingLevels(modelID string) []string
+}
+
 // PromptTooLongError is returned when the API rejects a request due to context size.
 type PromptTooLongError struct {
 	Message    string

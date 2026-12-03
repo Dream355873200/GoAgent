@@ -272,10 +272,10 @@ func (m *Manager) FormatForSystemPrompt() string {
 	}
 
 	hint := "You are currently in PLAN MODE. In this mode:\n"
-	hint += "- Only use read-only tools (Read, Glob, Grep, etc.)\n"
-	hint += "- Do NOT use write tools (Edit, Write, Bash with side effects)\n"
-	hint += "- Write your plan to the plan file\n"
-	hint += "- Use ExitPlanMode when your plan is ready for review\n"
+	hint += "- Only use read-only / inspection tools to gather context\n"
+	hint += "- Do NOT invoke mutating, destructive, or side-effecting tools\n"
+	hint += "- Formulate and record a clear, actionable plan\n"
+	hint += "- Call ExitPlanMode when your plan is ready for review\n"
 
 	if m.filePath != "" {
 		hint += fmt.Sprintf("\nPlan file: %s\n", m.filePath)

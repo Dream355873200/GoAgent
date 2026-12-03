@@ -57,6 +57,8 @@ import (
 
 // App is the central object of a GoAgent application.
 // Create one with New(), register tools, then run.
+// 内部按职责拆分为四个嵌入式子状态组（配置与工具注册 / 子系统存储 / 观测 / 运行态生命周期），
+// 保持公开 API 不变的同时避免字段平铺成上帝对象。
 type App struct {
 	mu          sync.RWMutex
 	provider    provider.Provider
@@ -67,14 +69,31 @@ type App struct {
 	middlewares []MiddlewareWithFilter
 	config      appConfig
 
-	// 内部子系统（由 New() 按需初始化）。
-	taskStore   task.StoreInterface   // Task 系统存储（WithTaskTools 启用时初始化）
-	planMgr     plan.StoreInterface   // Plan Mode 管理器（WithPlanTools 启用时初始化）
+	appSubsystems
+	appObservability
+	appRuntimeState
+}
+
+// appSubsystems 存放按需初始化的可选子系统（Task / Plan / Hooks / BgTask / MCP / Pipeline）。
+type appSubsystems struct {
+	taskStore   task.StoreInterface   // Task 系统存储
+	planMgr     plan.StoreInterface   // Plan Mode 管理器
 	hooksMgr    *hooks.Manager        // Hooks 管理器
 	bgTaskMgr   *bgtask.Manager       // 内置后台任务管理器（自定义存储时为 nil）
 	bgTaskStore bgtask.StoreInterface // 后台任务存储（内置 Manager 或宿主自定义）
 	mcpClients  []*mcp.Client         // MCP 客户端列表
+	pipelineCfg *PipelineConfig       // UsePipeline 保存的配置；每次 RunPipeline 新建运行实例
+}
 
+// appObservability 存放成本、分析与 Observer 注册表。
+type appObservability struct {
+	costTracker      *cost.Tracker            // 成本追踪器
+	analyticsTracker *analytics.Tracker       // 分析追踪器
+	obsRegistry      *observer.SyncObservable // Observer 注册表
+}
+
+// appRuntimeState 存放跨运行常驻状态、交互路由与生命周期控制。
+type appRuntimeState struct {
 	// runtimes 是各会话跨运行常驻的状态：sessionID → *sessionRuntime（见
 	// sessionruntime.go；闲置超时或 CloseSession 释放）。
 	runtimes         sync.Map
@@ -88,48 +107,28 @@ type App struct {
 	closeOnce  sync.Once
 	closed     atomic.Bool
 
-	// Pipeline DAG 编排（可选）
-	pipelineCfg *PipelineConfig // UsePipeline 保存的配置；每次 RunPipeline 新建运行实例
-
-	// HTTP/WebSocket 处理器（可选）
-	askUserHandler   *AskUserHandler   // 异步提问处理器
-	interruptHandler *InterruptHandler // 中断处理器
-
-	// 可观测性子系统
-	costTracker      *cost.Tracker            // 成本追踪器
-	analyticsTracker *analytics.Tracker       // 分析追踪器
-	obsRegistry      *observer.SyncObservable // Observer 注册表
+	// HTTP / 交互处理器（受 App.mu 保护）
+	askUserHandler     *AskUserHandler
+	interruptHandler   *InterruptHandler
+	interactionRouting bool
 
 	// 全局权限模式的运行时覆写：-1 = 未覆写（沿用构造配置）。
 	permModeOverride atomic.Int32
 
-	// gates 登记所有进行中运行的权限门（见 acquireGate），使模式切换与
-	// Guard 增删即时作用于它们——多个会话可以同时在跑。
+	// gates 登记所有进行中运行的权限门（见 acquireGate）。
 	gatesMu sync.Mutex
 	gates   map[*permission.Gate]*liveGate
 
-	// hub 是会话事件日志（见 sessionlog.go；WithSessionStream 或 HTTP 模式
-	// 启用，未启用时为 nil）。
+	// hub 是会话事件日志（见 sessionlog.go）。
 	hubMu sync.Mutex
 	hub   *eventHub
 
-	// interactionRouting 为 true 时没有显式订阅的审批与提问发布到会话事件
-	// 日志（HTTP 模式启用；受 mu 保护）。
-	interactionRouting bool
-
-	// events 是已注册的自定义事件 schema（RegisterEvent）；runSinks 登记各
-	// 会话进行中运行的事件出口（EmitEvent 注入）。见 custom.go。
-	events   eventRegistry
-	runSinks runSinks
-
-	// aguiParks 登记 AG-UI 剖面中停在审批/提问上的运行（见 agui.go）。
+	// events / runSinks / aguiParks / mcpBusy / frontend：协议与外部交互运行态。
+	events    eventRegistry
+	runSinks  runSinks
 	aguiParks aguiParks
-
-	// mcpBusy 登记正被 MCP agent 调用使用的会话（见 mcpserver.go）。
-	mcpBusy sync.Map
-	// frontend 登记等待前端返回结果的前端工具调用（见 frontend.go；AG-UI
-	// 与 v1 两个剖面的结果都投递到这里）。
-	frontend frontendCalls
+	mcpBusy   sync.Map
+	frontend  frontendCalls
 }
 
 // registeredTool wraps a user-defined tool with its generated schema.
@@ -142,10 +141,12 @@ type registeredTool struct {
 func New(opts ...Option) *App {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	app := &App{
-		tools:      make(map[string]*registeredTool),
-		config:     defaultConfig(),
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
+		tools:  make(map[string]*registeredTool),
+		config: defaultConfig(),
+		appRuntimeState: appRuntimeState{
+			baseCtx:    baseCtx,
+			baseCancel: baseCancel,
+		},
 	}
 	app.permModeOverride.Store(-1) // -1 = 未覆写，沿用构造配置
 	for _, opt := range opts {
@@ -1564,10 +1565,11 @@ func (a *App) buildSystemPrompt(cfg appConfig, memMgr *memory.Manager, workDir, 
 	promptDir := effectivePromptDir(cfg, sessionID)
 
 	if cfg.systemPrompt != "" {
-		// 传统模式：用户提供的纯字符串
+		// 用户显式提供系统提示词
 		builder.AddBasePrompt(cfg.systemPrompt)
-	} else {
-		// 默认：加载 prompt 体系（promptDir 优先，否则嵌入默认值）
+	} else if cfg.codingPrompt || cfg.builtinTools || promptDir != "" {
+		// 编程 Agent 预设（WithCodingPreset / WithBuiltinTools / 显式外部 PromptDir）：
+		// 加载完整多段提示词体系（promptDir 优先，否则嵌入默认值）。
 		builder.AddSection("identity", resolvePrompt(promptDir, prompts.Identity), nil)
 		builder.AddSection("doing_tasks", resolvePrompt(promptDir, prompts.DoingTasks), nil)
 		builder.AddSection("actions", resolvePrompt(promptDir, prompts.Actions), nil)
@@ -1575,6 +1577,9 @@ func (a *App) buildSystemPrompt(cfg appConfig, memMgr *memory.Manager, workDir, 
 		builder.AddSection("tone_style", resolvePrompt(promptDir, prompts.ToneStyle), nil)
 		builder.AddSection("output_efficiency", resolvePrompt(promptDir, prompts.OutputEfficiency), nil)
 		builder.AddSection("reminder", resolvePrompt(promptDir, prompts.Reminder), nil)
+	} else {
+		// 通用默认：极简、工具无关的智能体提示词，不掺杂软件工程 / Claude Code 假设。
+		builder.AddBasePrompt(prompts.MustLoad(prompts.Default))
 	}
 
 	// 角色卡（WithSessionRoleCard / WithSessionResolver）：团队/多身份会话的持久身份层，紧随
@@ -1583,21 +1588,36 @@ func (a *App) buildSystemPrompt(cfg appConfig, memMgr *memory.Manager, workDir, 
 		builder.AddSection("role_card", card, nil)
 	}
 
-	// 环境信息（平台/Shell/工作目录）：无条件注入——工作目录是模型的
-	// 寻址基准（对齐 Claude Code 的 Working directory 行）。会话目录未
-	// 提供（未配 WithSessionWorkDir）时回退进程 cwd。
-	if workDir == "" {
-		if wd, err := os.Getwd(); err == nil {
-			workDir = wd
-		}
+	// 环境信息（平台/Shell/工作目录）：按需注入——显式 WithEnvironmentInfo 优先；
+	// 否则仅在有工作目录、启用编程预设/内置工具/Git 上下文或沙箱时注入，
+	// 避免纯对话 / 业务 API Agent 被硬塞宿主机 OS 与 Shell 路径。
+	includeEnv := false
+	if cfg.envInfo != nil {
+		includeEnv = *cfg.envInfo
+	} else {
+		includeEnv = workDir != "" || cfg.codingPrompt || cfg.builtinTools || cfg.enableGitStatus || cfg.sandbox != nil
 	}
-	builder.SetProjectDir(workDir)
-	builder.AddEnvironmentInfo()
+	if includeEnv {
+		envDir := workDir
+		if envDir == "" {
+			if wd, err := os.Getwd(); err == nil {
+				envDir = wd
+			}
+		}
+		builder.SetProjectDir(envDir)
+		builder.AddEnvironmentInfo()
+	}
 
 	// Git 状态（WithGitContext 启用时才注入）。仓库根从工作目录探测——
 	// 多项目会话场景下进程 cwd 与会话目录不同，git 上下文必须对齐后者。
 	if cfg.enableGitStatus {
-		root := sysprompt.DetectGitRootIn(workDir)
+		gitDir := workDir
+		if gitDir == "" {
+			if wd, err := os.Getwd(); err == nil {
+				gitDir = wd
+			}
+		}
+		root := sysprompt.DetectGitRootIn(gitDir)
 		if root != "" {
 			builder.SetGitRoot(root)
 		}

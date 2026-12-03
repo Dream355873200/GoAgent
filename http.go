@@ -13,8 +13,9 @@ import (
 
 	"github.com/Dream355873200/GoAgent/internal/safename"
 	"github.com/Dream355873200/GoAgent/message"
-	"github.com/Dream355873200/GoAgent/provider/openai"
 	"github.com/Dream355873200/GoAgent/protocol"
+	"github.com/Dream355873200/GoAgent/provider"
+	"github.com/Dream355873200/GoAgent/provider/openai"
 	"github.com/Dream355873200/GoAgent/session"
 	"github.com/Dream355873200/GoAgent/task"
 )
@@ -511,6 +512,10 @@ func newHTTPMux(app *App) *http.ServeMux {
 			http.Error(w, "session_id 必填", http.StatusBadRequest)
 			return
 		}
+		if err := safename.Check("session_id", sessionID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{"tools": app.PendingFrontendTools(sessionID)})
 	})
@@ -565,17 +570,28 @@ func newHTTPMux(app *App) *http.ServeMux {
 
 	// POST /askuser — AskUser 响应端点
 	// 前端接收到 ask_user SSE 事件后，通过此端点返回用户回答。
+	// 带 session_id 时校验提问归属，防止跨会话代答。
 	mux.HandleFunc("POST /askuser", func(w http.ResponseWriter, r *http.Request) {
 		var req protocol.AskUserAnswer
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "无效的请求体", http.StatusBadRequest)
 			return
 		}
+		if req.SessionID != "" {
+			if err := safename.Check("session_id", req.SessionID); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
 
 		// 使用 AskUserHandler 处理响应
 		var resolved bool
 		if askUserHandler := app.getAskUserHandler(); askUserHandler != nil {
-			resolved = askUserHandler.Resolve(req.RequestID, req.Answer)
+			if req.SessionID != "" {
+				resolved = askUserHandler.ResolveForSession(req.SessionID, req.RequestID, req.Answer)
+			} else {
+				resolved = askUserHandler.Resolve(req.RequestID, req.Answer)
+			}
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -592,8 +608,14 @@ func newHTTPMux(app *App) *http.ServeMux {
 	// 内存中——历史消息里没有这些。run 已结束 / 引擎重启过时无未决，
 	// 前端按历史渲染、不复活提问卡。
 	mux.HandleFunc("GET /pending-ask", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		sessionID := r.URL.Query().Get("session_id")
+		if sessionID != "" {
+			if err := safename.Check("session_id", sessionID); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
 		var pending *AskUserRequest
 		if h := app.getAskUserHandler(); sessionID != "" && h != nil {
 			pending = h.PendingBySession(sessionID)
@@ -612,8 +634,14 @@ func newHTTPMux(app *App) *http.ServeMux {
 
 	// GET /pending-approval — 会话未决的权限审批（前端重载/重连后恢复审批卡）。
 	mux.HandleFunc("GET /pending-approval", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
 		sessionID := r.URL.Query().Get("session_id")
+		if sessionID != "" {
+			if err := safename.Check("session_id", sessionID); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
 		items := []map[string]any{}
 		if handler, ok := app.getApprover().(*PermissionHandler); ok && sessionID != "" {
 			for _, p := range handler.PendingBySession(sessionID) {
@@ -647,6 +675,10 @@ func newHTTPMux(app *App) *http.ServeMux {
 		// 不能经 HTTP 暴露。
 		if req.SessionID == "" {
 			http.Error(w, "session_id 字段必填", http.StatusBadRequest)
+			return
+		}
+		if err := safename.Check("session_id", req.SessionID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if req.AgentID != "" {
@@ -690,6 +722,10 @@ func newHTTPMux(app *App) *http.ServeMux {
 			http.Error(w, "session_id 字段必填", http.StatusBadRequest)
 			return
 		}
+		if err := safename.Check("session_id", sessionID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		// 子代理没有排队车道：带 agent_id 的消息直接投进它的插话车道。
 		if req.AgentID != "" {
 			w.Header().Set("Content-Type", "application/json")
@@ -723,6 +759,12 @@ func newHTTPMux(app *App) *http.ServeMux {
 			return
 		}
 		sessionID := r.URL.Query().Get("session_id")
+		if sessionID != "" {
+			if err := safename.Check("session_id", sessionID); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
 		items := steering.ListQueued(sessionID)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
@@ -746,6 +788,10 @@ func newHTTPMux(app *App) *http.ServeMux {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.SessionID == "" || req.ItemID == "" {
 			http.Error(w, "session_id 与 item_id 字段必填", http.StatusBadRequest)
+			return
+		}
+		if err := safename.Check("session_id", req.SessionID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		text, ok := steering.RemoveQueued(req.SessionID, req.ItemID)
@@ -812,8 +858,8 @@ func newHTTPMux(app *App) *http.ServeMux {
 	})
 
 	// GET /thinking — 当前思考档位；带 session_id 时优先返回会话覆盖。
-	// values 是当前生效模型（会话覆盖模型 ?? 全局模型）支持的档位集
-	//（ThinkingLevels，各模型家族不同），前端按它渲染档位选择。
+	// values 优先经 provider.ThinkingLevelsProvider 查询（按当前 Provider/模型自适应），
+	// 未实现该接口时回退 openai.ThinkingLevels。
 	mux.HandleFunc("GET /thinking", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		effort := app.CurrentThinkingEffort()
@@ -826,7 +872,13 @@ func newHTTPMux(app *App) *http.ServeMux {
 				model = m
 			}
 		}
-		json.NewEncoder(w).Encode(map[string]any{"effort": effort, "values": openai.ThinkingLevels(model)})
+		var values []string
+		if tlp, ok := app.Provider().(provider.ThinkingLevelsProvider); ok {
+			values = tlp.ThinkingLevels(model)
+		} else {
+			values = openai.ThinkingLevels(model)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"effort": effort, "values": values})
 	})
 
 	// POST /thinking — 运行时切换思考强度档位（自下一次 run 起生效）。
@@ -923,11 +975,13 @@ func newHTTPMux(app *App) *http.ServeMux {
 		tools := make([]toolInfoResponse, 0, len(app.toolOrder))
 		for _, name := range app.toolOrder {
 			rt := app.tools[name]
+			effectName, concurrent := toolEffectInfo(rt.def)
 			tools = append(tools, toolInfoResponse{
 				Name:        name,
 				Description: rt.def.Description,
 				Permission:  rt.def.Permission.String(),
-				Concurrent:  rt.def.Concurrent,
+				Concurrent:  concurrent,
+				Effect:      effectName,
 			})
 		}
 		app.mu.RUnlock()
@@ -1236,6 +1290,10 @@ func newHTTPMux(app *App) *http.ServeMux {
 			http.Error(w, "session_id 参数必填", http.StatusBadRequest)
 			return
 		}
+		if err := safename.Check("session_id", sessionID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		agents := app.Subagents(sessionID)
 		if agents == nil {
 			agents = []SubagentInfo{}
@@ -1249,6 +1307,10 @@ func newHTTPMux(app *App) *http.ServeMux {
 		sessionID := r.URL.Query().Get("session_id")
 		if sessionID == "" {
 			http.Error(w, "session_id 参数必填", http.StatusBadRequest)
+			return
+		}
+		if err := safename.Check("session_id", sessionID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		info, msgs, ok := app.Subagent(sessionID, r.PathValue("id"))
@@ -1315,6 +1377,23 @@ type toolInfoResponse struct {
 	Description string `json:"description"`
 	Permission  string `json:"permission"`
 	Concurrent  bool   `json:"concurrent"`
+	Effect      string `json:"effect,omitempty"`
+}
+
+func toolEffectInfo(def ToolDef) (effectName string, concurrent bool) {
+	switch def.Effect {
+	case EffectReadOnly:
+		return "read_only", true
+	case EffectParallel:
+		return "parallel", true
+	case EffectExclusive:
+		return "exclusive", false
+	default:
+		if def.Concurrent {
+			return "parallel", true
+		}
+		return "exclusive", false
+	}
 }
 
 func errString(err error) string {

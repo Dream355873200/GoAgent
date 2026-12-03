@@ -724,12 +724,24 @@ var modelCapabilities = map[string]provider.Capabilities{
 		SupportsCaching:  true,
 	},
 	"claude-haiku-4-5": {
-		ContextWindow:   200_000,
-		MaxOutputTokens: 64_000,
-		SupportsTools:   true,
-		SupportsVision:  true,
-		SupportsCaching: true,
+		ContextWindow:    200_000,
+		MaxOutputTokens:  64_000,
+		SupportsTools:    true,
+		SupportsVision:   true,
+		SupportsThinking: true,
+		SupportsCaching:  true,
 	},
+}
+
+// ThinkingLevels 实现 provider.ThinkingLevelsProvider：返回 Anthropic 模型支持的思考档位。
+func (p *Provider) ThinkingLevels(modelID string) []string {
+	if modelID == "" {
+		modelID = p.Capabilities().ModelID
+	}
+	if !capabilitiesFor(modelID).SupportsThinking {
+		return nil
+	}
+	return []string{"off", "low", "medium", "high"}
 }
 
 // capabilitiesFor 容错查找模型能力：精确匹配 → 去掉平台前缀与版本/日期后缀后

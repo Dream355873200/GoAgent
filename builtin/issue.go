@@ -20,24 +20,23 @@ import (
 const issueKind = "issue"
 
 type issueReportInput struct {
-	Title string `json:"title" desc:"问题简述（一句话，如：登录后白屏）" required:"true"`
-	// Severity 严重度：error=功能不可用/崩溃；warning=功能可用但有缺陷；info=体验问题
+	Title string `json:"title" desc:"问题简述（一句话概括缺陷或异常）" required:"true"`
+	// Severity 严重度：error=功能不可用/崩溃；warning=功能可用但有缺陷；info=体验或改进建议
 	Severity string `json:"severity" desc:"严重度" enum:"error,warning,info" required:"true"`
-	// Detail 复现路径与证据（步骤、截图路径、logcat 摘录）
-	Detail string `json:"detail,omitempty" desc:"复现步骤与证据（截图路径/logcat 摘录）"`
-	// Evidence 截图文件路径（逗号分隔多个）
-	Evidence string `json:"evidence,omitempty" desc:"证据截图路径（screenshot 工具返回的路径，逗号分隔）"`
+	// Detail 复现步骤、上下文与诊断证据
+	Detail string `json:"detail,omitempty" desc:"复现步骤、现象与诊断证据"`
+	// Evidence 关联的证据文件路径（逗号分隔多个）
+	Evidence string `json:"evidence,omitempty" desc:"关联证据文件路径（逗号分隔，如日志、截图或报告路径）"`
 }
 
-// IssueReportTool 报告一个问题（测试发现缺陷时用）。
+// IssueReportTool 报告一个问题（测试、巡检或执行过程中发现缺陷时使用）。
 func IssueReportTool(store task.StoreInterface) goagent.ToolDef {
 	return goagent.ToolDef{
-		Description: "报告一个缺陷/问题（测试或开发中发现）。测试过程中发现问题（页面白屏、断言失败、logcat crash、" +
-			"analyze error）时用本工具记录——问题进入「问题」页签，修复后用 IssueResolve 关闭。" +
-			"注意：跨多轮的工作项用 TaskCreate（任务），当场能修的缺陷用本工具（问题）。",
+		Description: "记录执行或验证过程中发现的缺陷/问题，修复后使用 IssueResolve 关闭。" +
+			"跨多轮的工作项用 TaskCreate，具体缺陷与异常记录用本工具。",
 		Input:      issueReportInput{},
 		Permission: goagent.ReadOnly,
-		Concurrent: true,
+		Effect:     goagent.EffectParallel,
 		Execute: func(ctx goagent.Context, in issueReportInput) (string, error) {
 			sev := strings.ToLower(in.Severity)
 			switch sev {
@@ -65,12 +64,10 @@ type issueResolveInput struct {
 // IssueResolveTool 关闭一个已修复的问题。
 func IssueResolveTool(store task.StoreInterface) goagent.ToolDef {
 	return goagent.ToolDef{
-		Description: "标记一个问题为已解决（IssueReport 记录的）。修复完成并验证通过后调用。" +
-			"已解决的问题保留在「问题」页签（半透明+已解决标记），历史可查——它证明这个问题存在过且被修过。" +
-			"流程：阻塞测试的问题 → 当场修复 → 验证 → 本工具标记；不阻塞的 → 测完一并修复标记。",
-		Input:      issueResolveInput{},
-		Permission: goagent.ReadOnly,
-		Concurrent: true,
+		Description: "将 IssueReport 记录的问题标记为已解决。在修复完成并验证通过后调用，保留可追溯的解决记录。",
+		Input:       issueResolveInput{},
+		Permission:  goagent.ReadOnly,
+		Effect:      goagent.EffectParallel,
 		Execute: func(ctx goagent.Context, in issueResolveInput) (string, error) {
 			s := storeFor(ctx, store)
 			t := s.Get(in.IssueID)

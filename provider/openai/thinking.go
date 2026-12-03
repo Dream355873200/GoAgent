@@ -12,6 +12,14 @@ import (
 	"github.com/Dream355873200/GoAgent/message"
 )
 
+// ThinkingLevels 实现 provider.ThinkingLevelsProvider：返回指定模型支持的规范思考档位。
+func (p *Provider) ThinkingLevels(modelID string) []string {
+	if modelID == "" {
+		modelID = p.Capabilities().ModelID
+	}
+	return ThinkingLevels(modelID)
+}
+
 // ThinkingLevels 模型家族支持的规范思考档位；nil = 该模型没有思考旋钮
 // （UI 隐藏档位选择）。空串「默认」档恒可用，不入列。
 func ThinkingLevels(modelID string) []string {

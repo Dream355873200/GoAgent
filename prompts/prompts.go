@@ -26,8 +26,10 @@ import (
 //go:embed *.md
 var FS embed.FS
 
-// 提示词文件名常量。对齐 Claude Code 的 prompt sections。
+// 提示词文件名常量。Default 是通用智能体极简默认提示词；其余用于编程 Agent 预设
+// （WithCodingPreset）或压缩 / 分类器子系统。
 const (
+	Default          = "system-default.prompt.md"
 	Identity         = "system-identity.prompt.md"
 	Reminder         = "system-reminder.prompt.md"
 	Compact          = "compact.prompt.md"
@@ -70,7 +72,7 @@ func LoadWithVars(name string, vars map[string]string) string {
 // DefaultFiles 返回所有嵌入的提示词文件名列表。
 func DefaultFiles() []string {
 	return []string{
-		Identity, Reminder, Compact,
+		Default, Identity, Reminder, Compact,
 		DoingTasks, Actions, UsingTools,
 		ToneStyle, OutputEfficiency, YoloClassifier,
 	}

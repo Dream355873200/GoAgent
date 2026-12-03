@@ -67,7 +67,9 @@ type promptConfig struct {
 	systemPrompt        string
 	promptDir           string
 	projectContextFiles []string
-	enableGitStatus     bool // 是否在 system prompt 中注入 Git 状态（默认不启用）
+	enableGitStatus     bool  // 是否在 system prompt 中注入 Git 状态（默认不启用）
+	codingPrompt        bool  // WithCodingPreset 启用完整软件工程提示词套件
+	envInfo             *bool // nil=自动（有工作目录/编程预设/内置文件或Shell工具时注入）；显式 true/false 强制开关
 }
 
 type limitConfig struct {
@@ -1381,6 +1383,24 @@ func WithPostCompactReminder(rs compaction.ReminderSource) Option {
 		if rs != nil {
 			c.postCompact = append(c.postCompact, rs)
 		}
+	})
+}
+
+// WithCodingPreset 启用软件工程 / 编码 Agent 预设：加载完整的编码提示词套件
+// （identity / doing_tasks / actions / using_tools / tone_style / output_efficiency / reminder）
+// 并自动注入宿主环境信息段。未启用时，App 默认使用极简的通用智能体提示词，不掺杂编程假设。
+func WithCodingPreset() Option {
+	return optionFunc(func(c *appConfig) {
+		c.codingPrompt = true
+	})
+}
+
+// WithEnvironmentInfo 显式开关 system prompt 中的 # Environment 段（平台/Shell/工作目录）。
+// 未显式设置时自动判断：启用了 WithCodingPreset / WithGitContext、配置了会话工作目录、
+// 或启用了本地内置工具时注入；纯对话 / 业务 API Agent 默认不注入本机 OS 与 Shell 信息。
+func WithEnvironmentInfo(enabled bool) Option {
+	return optionFunc(func(c *appConfig) {
+		c.envInfo = &enabled
 	})
 }
 

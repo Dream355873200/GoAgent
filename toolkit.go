@@ -4,13 +4,13 @@ package goagent
 // 开发者可通过 WithToolKits() 快速注册一组相关工具，
 // 或通过 ToolKit.Tools() 获取工具列表后自定义注册。
 //
-// 框架内置以下 ToolKit：
-//   - FileKit()    — 文件操作：Read/Write/Edit
-//   - SearchKit()  — 搜索：Glob/Grep
-//   - ShellKit()   — Shell 执行：Bash
-//   - InteractKit() — 用户交互：AskUser
-//   - CodeKit()    — 代码开发全套：FileKit + SearchKit + ShellKit
-//   - AllKit()     — 全部内置工具
+// 框架内置以下 ToolKit（位于 github.com/Dream355873200/GoAgent/builtin）：
+//   - builtin.FileKit()    — 文件操作：Read/Write/Edit
+//   - builtin.SearchKit()  — 搜索：Glob/Grep
+//   - builtin.ShellKit()   — Shell 执行：Bash
+//   - builtin.InteractKit() — 用户交互：AskUser
+//   - builtin.CodeKit()    — 代码开发全套：FileKit + SearchKit + ShellKit
+//   - builtin.AllKit()     — 全部核心工具
 type ToolKit struct {
 	// Name 是工具包名称。
 	Name string
@@ -57,7 +57,7 @@ func QuickTool[T any](name, description string, perm Permission, execute func(Co
 }
 
 // QuickReadOnlyTool 是只读工具的简化定义。
-// 自动设置 Permission=ReadOnly 和 Concurrent=true。
+// 自动设置 Permission=ReadOnly 与 Effect=EffectReadOnly。
 //
 // 示例：
 //
@@ -76,14 +76,14 @@ func QuickReadOnlyTool[T any](name, description string, execute func(Context, T)
 			Description: description,
 			Input:       input,
 			Permission:  ReadOnly,
-			Concurrent:  true,
+			Effect:      EffectReadOnly,
 			Execute:     execute,
 		},
 	}
 }
 
 // QuickDangerousTool 是危险工具的简化定义。
-// 自动设置 Permission=Dangerous 和 Concurrent=false。
+// 自动设置 Permission=Dangerous 与 Effect=EffectExclusive。
 func QuickDangerousTool[T any](name, description string, execute func(Context, T) (string, error), input T) NamedTool {
 	return NamedTool{
 		Name: name,
@@ -91,7 +91,7 @@ func QuickDangerousTool[T any](name, description string, execute func(Context, T
 			Description: description,
 			Input:       input,
 			Permission:  Dangerous,
-			Concurrent:  false,
+			Effect:      EffectExclusive,
 			Execute:     execute,
 		},
 	}

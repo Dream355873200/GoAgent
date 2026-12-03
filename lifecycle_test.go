@@ -345,3 +345,132 @@ func TestP0_AGUIMultiToolResult_CostPricing_ExtractMem(t *testing.T) {
 		t.Fatalf("MEMORY.md 被截断或丢失数据: len=%d", len(raw))
 	}
 }
+
+type customThinkingProvider struct {
+	provider.Provider
+	levels []string
+}
+
+func (p customThinkingProvider) ThinkingLevels(string) []string { return p.levels }
+
+// TestGeneralPurposeDefaultsAndHTTPConsistency 验证通用化改造与 HTTP 一致性：
+// 1) 默认提示词为通用智能体且不注入本机 Shell/Environment；WithCodingPreset 加载完整编程提示词与环境段；
+// 2) QuickReadOnlyTool / InferTool 使用 Effect 语义，非法选项立即 panic；
+// 3) GET /thinking 尊重 Provider 的 ThinkingLevelsProvider、GET /tools 返回 effect、POST /askuser 校验会话归属与 safename。
+func TestGeneralPurposeDefaultsAndHTTPConsistency(t *testing.T) {
+	// 1. 通用默认 vs 编程预设
+	general := New()
+	gp := general.GetSystemPrompt()
+	if strings.Contains(gp, "软件工程") || strings.Contains(gp, "Claude Code") || strings.Contains(gp, "# Environment") {
+		t.Fatalf("通用默认提示词不应包含编程/Claude Code/本机环境假设:\n%s", gp)
+	}
+	coding := New(WithCodingPreset())
+	cp := coding.GetSystemPrompt()
+	if !strings.Contains(cp, "软件工程") || !strings.Contains(cp, "# Environment") || strings.Contains(cp, "Claude Code") {
+		t.Fatalf("WithCodingPreset 应加载编程套件与环境段且不含旧品牌:\n%s", cp)
+	}
+
+	// 2. QuickReadOnlyTool / InferTool 使用 Effect，无效选项 panic
+	ro := QuickReadOnlyTool("ping", "ping", func(Context, struct{}) (string, error) { return "pong", nil }, struct{}{})
+	if ro.Def.Effect != EffectReadOnly {
+		t.Fatalf("QuickReadOnlyTool.Effect = %v, want EffectReadOnly", ro.Def.Effect)
+	}
+	inf := InferTool("lookup", "lookup", func(context.Context, struct{}) (string, error) { return "ok", nil })
+	if inf.Def.Effect != EffectReadOnly {
+		t.Fatalf("InferTool(ReadOnly).Effect = %v, want EffectReadOnly", inf.Def.Effect)
+	}
+	var panicked bool
+	func() {
+		defer func() { panicked = recover() != nil }()
+		InferTool("bad", "bad", func(context.Context, struct{}) (string, error) { return "", nil }, "invalid-opt")
+	}()
+	if !panicked {
+		t.Fatal("InferTool 传入非法选项类型应 panic")
+	}
+
+	// 3. HTTP: GET /thinking、GET /tools、POST /askuser 会话归属校验与 safename
+	ask := NewAskUserHandler()
+	app := New(
+		WithProvider(customThinkingProvider{Provider: scripted.New(), levels: []string{"off", "low", "high"}}),
+		WithNamedTools(ro),
+	)
+	app.SetAskUserHandler(ask)
+	defer app.Close(context.Background())
+
+	srv := httptest.NewServer(app.HTTPHandler())
+	defer srv.Close()
+
+	// GET /thinking 应返回自定义 Provider 的档位而非硬编码 openai 表
+	resp, err := http.Get(srv.URL + "/thinking")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var thinkResp struct {
+		Values []string `json:"values"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&thinkResp)
+	resp.Body.Close()
+	if strings.Join(thinkResp.Values, ",") != "off,low,high" {
+		t.Fatalf("GET /thinking 应使用 Provider.ThinkingLevels, got %v", thinkResp.Values)
+	}
+
+	// GET /tools 应包含 effect 字段且推导 concurrent=true
+	resp, err = http.Get(srv.URL + "/tools")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toolsResp []struct {
+		Name       string `json:"name"`
+		Effect     string `json:"effect"`
+		Concurrent bool   `json:"concurrent"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&toolsResp)
+	resp.Body.Close()
+	if len(toolsResp) != 1 || toolsResp[0].Effect != "read_only" || !toolsResp[0].Concurrent {
+		t.Fatalf("GET /tools 应输出 effect=read_only 与 concurrent=true, got %+v", toolsResp)
+	}
+
+	// GET /pending-tools 对非法 session_id 应 400
+	resp, err = http.Get(srv.URL + "/pending-tools?session_id=../evil")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法 session_id 应返回 400, got %d", resp.StatusCode)
+	}
+
+	// POST /askuser 带错误 session_id 不得代答其他会话的提问（HTTP 模式下提问路由到会话日志，经 PendingBySession 取回）
+	ansCh := make(chan string, 1)
+	go func() {
+		ans, _ := ask.AskSession("sess-owner", "确认吗?", nil)
+		ansCh <- ans
+	}()
+	var reqItem *AskUserRequest
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if reqItem = ask.PendingBySession("sess-owner"); reqItem != nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if reqItem == nil {
+		t.Fatal("未出现待处理提问")
+	}
+	wrongResp, err := http.Post(srv.URL+"/askuser", "application/json", strings.NewReader(`{"request_id":"`+reqItem.RequestID+`","session_id":"sess-other","answer":"hijack"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongResp.Body.Close()
+	if wrongResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("跨会话代答 /askuser 应返回 404, got %d", wrongResp.StatusCode)
+	}
+	okResp, err := http.Post(srv.URL+"/askuser", "application/json", strings.NewReader(`{"request_id":"`+reqItem.RequestID+`","session_id":"sess-owner","answer":"yes"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	okResp.Body.Close()
+	if okResp.StatusCode != http.StatusOK || <-ansCh != "yes" {
+		t.Fatalf("正确会话应成功作答, status=%d", okResp.StatusCode)
+	}
+}

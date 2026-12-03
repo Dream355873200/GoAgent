@@ -117,11 +117,26 @@ func (h *AskUserHandler) Subscribe(sessionID string) (<-chan *AskUserRequest, fu
 // Resolve 通过 requestID 解决一个待处理的提问请求。
 // 这是供 HTTP handler 等外部接口调用的便捷方法。
 func (h *AskUserHandler) Resolve(requestID string, answer string) bool {
-	val, ok := h.pending.LoadAndDelete(requestID)
+	return h.resolve(requestID, "", false, answer)
+}
+
+// ResolveForSession 同 Resolve，但仅当提问属于指定 sessionID 时才解决，防止跨会话代答。
+func (h *AskUserHandler) ResolveForSession(sessionID, requestID, answer string) bool {
+	return h.resolve(requestID, sessionID, true, answer)
+}
+
+func (h *AskUserHandler) resolve(requestID, sessionID string, checkSession bool, answer string) bool {
+	val, ok := h.pending.Load(requestID)
 	if !ok {
 		return false
 	}
 	req := val.(*AskUserRequest)
+	if checkSession && req.SessionID != sessionID {
+		return false
+	}
+	if _, loaded := h.pending.LoadAndDelete(requestID); !loaded {
+		return false
+	}
 	req.Respond(answer)
 	return true
 }

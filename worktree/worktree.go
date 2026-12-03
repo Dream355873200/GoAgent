@@ -102,7 +102,7 @@ func (m *Manager) createLocked(name string) (*Worktree, error) {
 	}
 
 	wtPath := filepath.Join(worktreesDir, name)
-	branch := "claude-worktree-" + name
+	branch := "goagent-worktree-" + name
 
 	// 创建 worktree。
 	cmd := exec.Command("git", "worktree", "add", wtPath, "-b", branch)

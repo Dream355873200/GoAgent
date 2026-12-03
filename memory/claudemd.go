@@ -39,6 +39,27 @@ type ClaudeMDLayer struct {
 	Level string
 }
 
+// DefaultProjectInstructionsConfig 按通用优先级推导项目指令文件路径：
+// 优先查找 AGENTS.md，不存在时回退 CLAUDE.md，兼容现有项目与通用开源约定。
+func DefaultProjectInstructionsConfig(workDir, homeDir string) *ClaudeMDConfig {
+	pick := func(candidates ...string) string {
+		for _, p := range candidates {
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
+		if len(candidates) > 0 {
+			return candidates[0]
+		}
+		return ""
+	}
+	return &ClaudeMDConfig{
+		UserPath:    pick(filepath.Join(homeDir, ".goagent", "AGENTS.md"), filepath.Join(homeDir, ".claude", "CLAUDE.md")),
+		ProjectPath: pick(filepath.Join(workDir, "AGENTS.md"), filepath.Join(workDir, "CLAUDE.md")),
+		LocalPath:   pick(filepath.Join(workDir, ".goagent", "AGENTS.md"), filepath.Join(workDir, ".claude", "CLAUDE.md")),
+	}
+}
+
 // DefaultClaudeMDConfig 从工作目录和用户主目录推导默认的三层路径。
 func DefaultClaudeMDConfig(workDir, homeDir string) *ClaudeMDConfig {
 	return &ClaudeMDConfig{
@@ -97,7 +118,7 @@ func (cfg *ClaudeMDConfig) FormatForSystemPrompt() string {
 	}
 
 	var parts []string
-	parts = append(parts, "# CLAUDE.md 指令")
+	parts = append(parts, "# 项目指令")
 
 	for _, layer := range layers {
 		header := fmt.Sprintf("## %s 级配置 (%s)", layerDisplayName(layer.Level), layer.Source)

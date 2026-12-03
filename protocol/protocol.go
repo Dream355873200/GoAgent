@@ -207,8 +207,10 @@ type ApproveRequest struct {
 }
 
 // AskUserAnswer POST /askuser 请求体——用户对提问的回答。
+// 携带 SessionID 时服务端校验请求归属，防止跨会话代答。
 type AskUserAnswer struct {
 	RequestID string `json:"request_id"`
+	SessionID string `json:"session_id,omitempty"`
 	Answer    string `json:"answer"`
 }
 

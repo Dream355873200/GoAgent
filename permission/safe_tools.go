@@ -15,7 +15,8 @@ var SafeYoloTools = map[string]bool{
 	"TaskList":   true,
 	"TaskUpdate": true,
 
-	// UI 工具
+	// 交互与规划工具（兼容内置名 AskUser 与历史别名 AskUserQuestion）
+	"AskUser":         true,
 	"AskUserQuestion": true,
 	"EnterPlanMode":   true,
 	"ExitPlanMode":    true,
