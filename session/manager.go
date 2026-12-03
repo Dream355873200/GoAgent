@@ -173,6 +173,41 @@ func (m *Manager) ReadLastCheckpoint(ctx context.Context, sessionID string) (*Ch
 	return c.ReadLastCheckpoint(ctx, sessionID)
 }
 
+// ClearCheckpoint 清除会话的挂起检查点。
+func (m *Manager) ClearCheckpoint(ctx context.Context, sessionID string) error {
+	if c, ok := m.store.(CheckpointClearer); ok {
+		return c.ClearCheckpoint(ctx, sessionID)
+	}
+	if c, ok := m.store.(Checkpointer); ok {
+		return c.WriteCheckpoint(ctx, sessionID, Checkpoint{Cleared: true})
+	}
+	return ErrCheckpointUnsupported
+}
+
+// Fork 从源会话 srcID 复制（或截断至 atMessageUID）创建一个新分支会话。
+func (m *Manager) Fork(ctx context.Context, srcID, atMessageUID, newID string) (string, error) {
+	bs, ok := m.store.(BranchStore)
+	if !ok {
+		return "", ErrBranchUnsupported
+	}
+	return bs.Fork(ctx, srcID, atMessageUID, newID)
+}
+
+// Rewind 将空闲会话回溯到 toMessageUID（含该消息）。会话正在运行时拒绝回溯。
+func (m *Manager) Rewind(ctx context.Context, sessionID, toMessageUID string) error {
+	m.mu.RLock()
+	busy := m.active[sessionID]
+	m.mu.RUnlock()
+	if busy {
+		return fmt.Errorf("会话 %s 正在运行中，无法回溯", sessionID)
+	}
+	bs, ok := m.store.(BranchStore)
+	if !ok {
+		return ErrBranchUnsupported
+	}
+	return bs.Rewind(ctx, sessionID, toMessageUID)
+}
+
 // Store 返回底层 SessionStore（供高级用户使用）。
 func (m *Manager) Store() SessionStore {
 	return m.store

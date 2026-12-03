@@ -3,6 +3,7 @@ package goagent
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -59,10 +60,17 @@ func (s *DirSandbox) Enter(ctx context.Context, sessionID string, policy Policy)
 		}
 	}
 
+	store, err := newRootFSStore(root, policy)
+	if err != nil {
+		_ = os.RemoveAll(root)
+		return nil, err
+	}
+
 	return &dirSandboxSession{
 		root:   root,
 		base:   base,
 		policy: policy,
+		fs:     store,
 	}, nil
 }
 
@@ -70,13 +78,16 @@ type dirSandboxSession struct {
 	root   string
 	base   string
 	policy Policy
+	fs     *rootFSStore
 }
+
+var _ FSSession = (*dirSandboxSession)(nil)
 
 func (s *dirSandboxSession) Root() string       { return s.root }
 func (s *dirSandboxSession) CommandDir() string { return s.root }
 func (s *dirSandboxSession) Policy() Policy     { return s.policy }
 
-// ResolvePath 相对路径按根解析 + Clean（词法捕获 `..` 逃逸），再按策略检查。
+// ResolvePath 相对路径按根解析 + Clean + 符号链接逃逸检查，再按策略检查。
 func (s *dirSandboxSession) ResolvePath(p string, op FSOp) (string, error) {
 	if p == "" {
 		return s.root, nil
@@ -90,12 +101,28 @@ func (s *dirSandboxSession) ResolvePath(p string, op FSOp) (string, error) {
 	if err := checkPath(s.policy.FS, abs, op); err != nil {
 		return "", err
 	}
+	if s.fs != nil {
+		if err := s.fs.checkNoSymlinkEscape(abs, op); err != nil {
+			return "", err
+		}
+	}
 	return abs, nil
 }
 
-// Close 删除沙箱根。防御性校验：根必须仍在 base 之下（防归一化逻辑
-// 出错时误删任意目录）。
+func (s *dirSandboxSession) ReadFile(p string) ([]byte, error) { return s.fs.ReadFile(p) }
+func (s *dirSandboxSession) WriteFile(p string, data []byte, perm os.FileMode) error {
+	return s.fs.WriteFile(p, data, perm)
+}
+func (s *dirSandboxSession) Stat(p string) (os.FileInfo, error)        { return s.fs.Stat(p) }
+func (s *dirSandboxSession) ReadDir(p string) ([]os.DirEntry, error)   { return s.fs.ReadDir(p) }
+func (s *dirSandboxSession) MkdirAll(p string, perm os.FileMode) error { return s.fs.MkdirAll(p, perm) }
+func (s *dirSandboxSession) FS() fs.FS                                 { return s.fs.FS() }
+
+// Close 先关闭全部 os.Root 句柄（避免 Windows 句柄占用目录），再删除沙箱根。
 func (s *dirSandboxSession) Close() error {
+	if s.fs != nil {
+		s.fs.close()
+	}
 	if s.root == "" {
 		return nil
 	}

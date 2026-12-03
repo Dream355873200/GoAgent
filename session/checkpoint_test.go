@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Dream355873200/GoAgent/message"
 )
 
 // checkpoint 往返：写入 → 读取最近一条 → Restore 回填到 Session。
@@ -81,16 +83,18 @@ func TestCheckpoint_ManagerViaFileStore(t *testing.T) {
 	}
 }
 
-// MemoryStore 未实现 Checkpointer → ErrCheckpointUnsupported。
+type bareSessionStore struct{ SessionStore }
+
+// 未实现 Checkpointer 的自定义存储 → ErrCheckpointUnsupported。
 func TestCheckpoint_UnsupportedStore(t *testing.T) {
-	mgr := NewManager(NewMemoryStore())
+	mgr := NewManager(bareSessionStore{NewMemoryStore()})
 	ctx := context.Background()
 
-	if err := mgr.WriteCheckpoint(ctx, "s", Checkpoint{}); err == nil {
-		t.Fatal("MemoryStore 不支持 checkpoint 应报错")
+	if err := mgr.WriteCheckpoint(ctx, "s", Checkpoint{}); err != ErrCheckpointUnsupported {
+		t.Fatalf("未实现 Checkpointer 应返回 ErrCheckpointUnsupported, got %v", err)
 	}
-	if _, err := mgr.ReadLastCheckpoint(ctx, "s"); err == nil {
-		t.Fatal("MemoryStore 读取也应报错")
+	if _, err := mgr.ReadLastCheckpoint(ctx, "s"); err != ErrCheckpointUnsupported {
+		t.Fatalf("读取也应返回 ErrCheckpointUnsupported, got %v", err)
 	}
 }
 
@@ -121,5 +125,90 @@ func TestCheckpoint_MixedWithMessages(t *testing.T) {
 	// 文件确实落盘。
 	if _, err := os.Stat(filepath.Join(dir, sid+".jsonl")); err != nil {
 		t.Fatalf("JSONL 文件应存在: %v", err)
+	}
+}
+
+// SQLiteStore / FileStore / MemoryStore 共同覆盖：持久 Checkpoint + Clear、Fork、Rewind 与摘要列表。
+func TestStores_SQLiteFileMemory_ForkRewindCheckpoint(t *testing.T) {
+	stores := []struct {
+		name  string
+		makeS func(t *testing.T) SessionStore
+	}{
+		{"Memory", func(t *testing.T) SessionStore { return NewMemoryStore() }},
+		{"File", func(t *testing.T) SessionStore { return NewFileStore(t.TempDir()) }},
+		{"SQLite", func(t *testing.T) SessionStore {
+			s, err := NewSQLiteStore(filepath.Join(t.TempDir(), "sessions.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			return s
+		}},
+	}
+
+	for _, sc := range stores {
+		t.Run(sc.name, func(t *testing.T) {
+			mgr := NewManager(sc.makeS(t))
+			ctx := context.Background()
+			sid, err := mgr.Create(ctx, map[string]string{"env": "test"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			u1 := message.NewUserMessage("第一个问题")
+			u1.UID = "u1"
+			a1 := message.NewAssistantMessage("第一个回答")
+			a1.UID = "a1"
+			u2 := message.NewUserMessage("第二个问题")
+			u2.UID = "u2"
+			a2 := message.NewAssistantMessage("第二个回答")
+			a2.UID = "a2"
+			for _, m := range []message.Message{u1, a1, u2, a2} {
+				if err := mgr.AppendMessage(ctx, sid, m); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Checkpoint 写入与清除
+			if err := mgr.WriteCheckpoint(ctx, sid, Checkpoint{Reason: "suspend", Turn: 2, MessageUID: "a2"}); err != nil {
+				t.Fatal(err)
+			}
+			if cp, err := mgr.ReadLastCheckpoint(ctx, sid); err != nil || cp == nil || cp.MessageUID != "a2" {
+				t.Fatalf("Checkpoint 读取失败: cp=%+v err=%v", cp, err)
+			}
+			if err := mgr.ClearCheckpoint(ctx, sid); err != nil {
+				t.Fatal(err)
+			}
+			if cp, err := mgr.ReadLastCheckpoint(ctx, sid); err != nil || cp != nil {
+				t.Fatalf("ClearCheckpoint 后应返回 nil: cp=%+v err=%v", cp, err)
+			}
+
+			// Fork 到 a1
+			forkID, err := mgr.Fork(ctx, sid, "a1", "")
+			if err != nil {
+				t.Fatalf("Fork 失败: %v", err)
+			}
+			forked, err := mgr.Get(ctx, forkID)
+			if err != nil || forked == nil || len(forked.Messages) != 2 || forked.Metadata.ParentSessionID != sid || forked.Metadata.ForkedAtUID != "a1" {
+				t.Fatalf("Fork 结果不符: %+v err=%v", forked, err)
+			}
+
+			// Rewind 原会话到 a1
+			if err := mgr.Rewind(ctx, sid, "a1"); err != nil {
+				t.Fatalf("Rewind 失败: %v", err)
+			}
+			rewound, err := mgr.Get(ctx, sid)
+			if err != nil || len(rewound.Messages) != 2 {
+				t.Fatalf("Rewind 后应剩 2 条消息, got %d err=%v", len(rewound.Messages), err)
+			}
+
+			// List 摘要校验（TurnCount 与首条消息）
+			list, err := mgr.List(ctx)
+			if err != nil || len(list) != 2 {
+				t.Fatalf("List 应返回 2 个会话, got %d err=%v", len(list), err)
+			}
+			if list[0].FirstMessage != "第一个问题" || list[0].TurnCount != 1 {
+				t.Fatalf("摘要字段不符: %+v", list[0])
+			}
+		})
 	}
 }

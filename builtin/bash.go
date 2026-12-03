@@ -2,8 +2,8 @@ package builtin
 
 import (
 	"context"
-
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -73,6 +73,15 @@ func executeBash(ctx context.Context, in BashInput) (string, error) {
 		if d := sb.CommandDir(); d != "" {
 			cmd.Dir = d
 		}
+		if allowEnv := sb.Policy().Env; len(allowEnv) > 0 {
+			var filtered []string
+			for _, k := range allowEnv {
+				if v, ok := os.LookupEnv(k); ok {
+					filtered = append(filtered, k+"="+v)
+				}
+			}
+			cmd.Env = filtered
+		}
 	} else if wd := goagent.WorkDirFromContext(ctx); wd != "" {
 		cmd.Dir = wd
 	}
@@ -107,11 +116,17 @@ func executeBash(ctx context.Context, in BashInput) (string, error) {
 	return result, nil
 }
 
-// runCommand 是内部辅助函数，执行命令并返回输出。
+// runCommand 是内部辅助函数，执行命令并返回输出；若沙箱实现 ExecSession 则自动路由进沙箱。
 func runCommand(ctx context.Context, name string, args ...string) (string, error) {
 	childCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
+	if sb := sandboxOf(ctx); sb != nil {
+		if es, ok := sb.(goagent.ExecSession); ok {
+			output, err := es.Exec(childCtx, name, args, sb.CommandDir())
+			return strings.TrimRight(string(output), "\n\r "), err
+		}
+	}
 	cmd := exec.CommandContext(childCtx, name, args...)
 	output, err := cmd.CombinedOutput()
 	return strings.TrimRight(string(output), "\n\r "), err

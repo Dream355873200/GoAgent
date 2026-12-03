@@ -1296,6 +1296,19 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 			}
 		}
 	}
+	// 延迟工具阈值（WithDeferredTools）：超出阈值的非优先工具自动标为 Deferred，经 tool_search 激活。
+	if cfg.deferredThreshold > 0 && len(tools) > cfg.deferredThreshold {
+		eagerCount := 0
+		for i := range tools {
+			if tools[i].Deferred {
+				continue
+			}
+			eagerCount++
+			if eagerCount > cfg.deferredThreshold {
+				tools[i].Deferred = true
+			}
+		}
+	}
 	// 本次运行附带的工具（AG-UI 前端工具）：与已注册工具重名的不加入。
 	for _, extra := range runToolsFrom(ctx) {
 		if a.tools[extra.Name] == nil {
@@ -1526,8 +1539,36 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 
 	agentLoop := loop.New(loopCfg)
 	dropped := false
+	storeCtx := context.WithoutCancel(ctx)
+	persistCP := persist && sess != nil && cfg.sessionManager != nil && (cfg.autoPersist == nil || *cfg.autoPersist)
+	turns := 0
 	for ev := range agentLoop.Run(ctx, input) {
 		pubEv := toPublicEvent(ev)
+		// 挂起与恢复持久化 Checkpoint：落盘挂起锚点（含最后消息 UID），唤醒或完成后清除。
+		if persistCP {
+			switch {
+			case pubEv.Type == EventTurnComplete:
+				turns++
+			case pubEv.Type == EventProgress && pubEv.StatusKey == "suspend":
+				if pubEv.Text != "" {
+					lastUID := ""
+					if msgs := agentLoop.FinalMessages(); len(msgs) > 0 {
+						lastUID = msgs[len(msgs)-1].UID
+					}
+					_ = cfg.sessionManager.WriteCheckpoint(storeCtx, sess.ID, session.Checkpoint{
+						Reason:     "suspend",
+						Turn:       turns,
+						MessageUID: lastUID,
+					})
+					_ = cfg.sessionManager.UpdateState(storeCtx, sess.ID, session.StateSuspended)
+				} else {
+					_ = cfg.sessionManager.ClearCheckpoint(storeCtx, sess.ID)
+					_ = cfg.sessionManager.UpdateState(storeCtx, sess.ID, sessionStateRunning)
+				}
+			case pubEv.Type == EventDone:
+				_ = cfg.sessionManager.ClearCheckpoint(storeCtx, sess.ID)
+			}
+		}
 		// EventDone 时附带完整对话记录（含摘要记录），供业务层持久化。
 		if pubEv.Type == EventDone {
 			pubEv.Messages = agentLoop.FinalMessages()

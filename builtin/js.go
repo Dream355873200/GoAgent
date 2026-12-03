@@ -205,16 +205,24 @@ func jsValueToString(v goja.Value) string {
 	return fmt.Sprintf("%v", v.Export())
 }
 
-// injectFSCapabilities 注入文件 host 函数（全部套沙箱射程）。
+// injectFSCapabilities 注入文件 host 函数（全部套沙箱射程；实现 FSSession 时经 Go 1.25 os.Root 防符号链接逃逸）。
 // 函数签名对齐 Node 风格命名但同步执行；路径违规返回 JS Error（LLM 可读）。
 func injectFSCapabilities(vm *goja.Runtime, sb goagent.SandboxSession) {
+	fss, hasFSS := sb.(goagent.FSSession)
+
 	_ = vm.Set("readFile", func(call goja.FunctionCall) goja.Value {
 		return jsWrapFS(vm, call, func(p string) (any, error) {
-			abs, err := sb.ResolvePath(p, goagent.OpRead)
-			if err != nil {
-				return nil, err
+			var raw []byte
+			var err error
+			if hasFSS {
+				raw, err = fss.ReadFile(p)
+			} else {
+				var abs string
+				abs, err = sb.ResolvePath(p, goagent.OpRead)
+				if err == nil {
+					raw, err = os.ReadFile(abs)
+				}
 			}
-			raw, err := os.ReadFile(abs)
 			if err != nil {
 				return nil, fmt.Errorf("无法读取 %s: %w", p, err)
 			}
@@ -228,6 +236,12 @@ func injectFSCapabilities(vm *goja.Runtime, sb goagent.SandboxSession) {
 				return nil, fmt.Errorf("writeFile(path, content) 需要 2 个参数")
 			}
 			content := jsValueToString(call.Arguments[1])
+			if hasFSS {
+				if err := fss.WriteFile(p, []byte(content), 0o644); err != nil {
+					return nil, fmt.Errorf("无法写入 %s: %w", p, err)
+				}
+				return nil, nil
+			}
 			abs, err := sb.ResolvePath(p, goagent.OpWrite)
 			if err != nil {
 				return nil, err
@@ -244,11 +258,17 @@ func injectFSCapabilities(vm *goja.Runtime, sb goagent.SandboxSession) {
 
 	_ = vm.Set("listDir", func(call goja.FunctionCall) goja.Value {
 		return jsWrapFS(vm, call, func(p string) (any, error) {
-			abs, err := sb.ResolvePath(p, goagent.OpRead)
-			if err != nil {
-				return nil, err
+			var entries []os.DirEntry
+			var err error
+			if hasFSS {
+				entries, err = fss.ReadDir(p)
+			} else {
+				var abs string
+				abs, err = sb.ResolvePath(p, goagent.OpRead)
+				if err == nil {
+					entries, err = os.ReadDir(abs)
+				}
 			}
-			entries, err := os.ReadDir(abs)
 			if err != nil {
 				return nil, fmt.Errorf("无法列出 %s: %w", p, err)
 			}
@@ -263,16 +283,26 @@ func injectFSCapabilities(vm *goja.Runtime, sb goagent.SandboxSession) {
 
 	_ = vm.Set("stat", func(call goja.FunctionCall) goja.Value {
 		return jsWrapFS(vm, call, func(p string) (any, error) {
-			abs, err := sb.ResolvePath(p, goagent.OpRead)
+			var fi os.FileInfo
+			var err error
+			if hasFSS {
+				fi, err = fss.Stat(p)
+			} else {
+				var abs string
+				abs, err = sb.ResolvePath(p, goagent.OpRead)
+				if err != nil {
+					return nil, err
+				}
+				fi, err = os.Stat(abs)
+			}
 			if err != nil {
+				if os.IsNotExist(err) {
+					return nil, nil
+				}
 				return nil, err
 			}
-			fi, err := os.Stat(abs)
-			if err != nil {
-				return nil, nil // 不存在 = null（对齐 Node fs.statSync 会 throw，这里温和一点）
-			}
 			return map[string]any{
-				"name":  filepath.Base(abs),
+				"name":  fi.Name(),
 				"size":  fi.Size(),
 				"isDir": fi.IsDir(),
 				"mode":  fi.Mode().String(),

@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"sync"
 
@@ -73,11 +75,18 @@ func (s *WorktreeSandbox) Enter(ctx context.Context, sessionID string, policy Po
 		}
 	}
 
+	store, err := newRootFSStore(wt.Path, policy)
+	if err != nil {
+		_ = mgr.Remove(wt, true)
+		return nil, err
+	}
+
 	return &worktreeSandboxSession{
 		mgr:         mgr,
 		wt:          wt,
 		policy:      policy,
 		keepOnClose: s.KeepOnClose,
+		fs:          store,
 	}, nil
 }
 
@@ -86,7 +95,10 @@ type worktreeSandboxSession struct {
 	wt          *worktree.Worktree
 	policy      Policy
 	keepOnClose bool
+	fs          *rootFSStore
 }
+
+var _ FSSession = (*worktreeSandboxSession)(nil)
 
 func (s *worktreeSandboxSession) Root() string       { return s.wt.Path }
 func (s *worktreeSandboxSession) CommandDir() string { return s.wt.Path }
@@ -105,10 +117,27 @@ func (s *worktreeSandboxSession) ResolvePath(p string, op FSOp) (string, error) 
 	if err := checkPath(s.policy.FS, abs, op); err != nil {
 		return "", err
 	}
+	if s.fs != nil {
+		if err := s.fs.checkNoSymlinkEscape(abs, op); err != nil {
+			return "", err
+		}
+	}
 	return abs, nil
 }
 
+func (s *worktreeSandboxSession) ReadFile(p string) ([]byte, error) { return s.fs.ReadFile(p) }
+func (s *worktreeSandboxSession) WriteFile(p string, data []byte, perm os.FileMode) error {
+	return s.fs.WriteFile(p, data, perm)
+}
+func (s *worktreeSandboxSession) Stat(p string) (os.FileInfo, error)        { return s.fs.Stat(p) }
+func (s *worktreeSandboxSession) ReadDir(p string) ([]os.DirEntry, error)   { return s.fs.ReadDir(p) }
+func (s *worktreeSandboxSession) MkdirAll(p string, perm os.FileMode) error { return s.fs.MkdirAll(p, perm) }
+func (s *worktreeSandboxSession) FS() fs.FS                                 { return s.fs.FS() }
+
 func (s *worktreeSandboxSession) Close() error {
+	if s.fs != nil {
+		s.fs.close()
+	}
 	if s.keepOnClose {
 		return nil
 	}

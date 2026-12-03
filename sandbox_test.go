@@ -167,3 +167,49 @@ func TestSandboxContextInjection(t *testing.T) {
 		t.Fatal("newContextFromStd 应提升 Sandbox 字段")
 	}
 }
+
+// 验证 Go 1.25 os.Root FSSession 读写、符号链接逃逸拦截与 ContainerSandbox 参数组装。
+func TestOSRootFSSessionAndContainerSandbox(t *testing.T) {
+	base := t.TempDir()
+	sess, err := NewDirSandbox(base).Enter(context.Background(), "osroot", Policy{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := sess.Close(); err != nil {
+			t.Fatalf("Close 应先释放 os.Root 句柄并成功删除目录: %v", err)
+		}
+	}()
+
+	fss, ok := sess.(FSSession)
+	if !ok {
+		t.Fatal("DirSandbox 应实现 FSSession")
+	}
+	if err := fss.WriteFile("sub/a.txt", []byte("hello root"), 0o644); err != nil {
+		t.Fatalf("FSSession.WriteFile 失败: %v", err)
+	}
+	raw, err := fss.ReadFile("sub/a.txt")
+	if err != nil || string(raw) != "hello root" {
+		t.Fatalf("FSSession.ReadFile = (%q, %v)", string(raw), err)
+	}
+	if _, err := fss.ReadFile("../escape.txt"); err == nil {
+		t.Fatal(".. 穿越应被 FSSession 拒绝")
+	}
+
+	// ContainerSandbox 参数组装（网络隔离、只读根、白名单环境变量、Windows cmd→sh 翻译）
+	t.Setenv("ALLOWED_ENV_TEST", "yes")
+	cs, err := NewContainerSandbox(ContainerSandboxConfig{Image: "alpine:3.20", BaseDir: t.TempDir()}).Enter(
+		context.Background(), "ctr", Policy{Net: NetDenyAll, Env: []string{"ALLOWED_ENV_TEST"}},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+	args := cs.(*containerSandboxSession).buildDockerArgs("cmd", []string{"/c", "echo hi"}, cs.Root())
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"--network none", "--read-only", "ALLOWED_ENV_TEST=yes", "alpine:3.20 sh -c echo hi"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("docker 参数缺少 %q: %s", want, joined)
+		}
+	}
+}

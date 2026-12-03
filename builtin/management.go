@@ -269,7 +269,7 @@ func skillDescOf(s *skill.Skill) string {
 // 否则模型不知道技能存在，永远不会调用。
 func skillToolDescription(reg *skill.Registry) string {
 	var sb strings.Builder
-	sb.WriteString("执行一个已注册的技能（slash command）——技能是领域工作流的完整操作指南（如测试策略、页面生成）。")
+	sb.WriteString("执行一个已注册的技能（slash command）——技能是领域工作流的完整操作指南。")
 	if reg != nil {
 		if skills := reg.List(); len(skills) > 0 {
 			sb.WriteString(" 可用技能:\n")
@@ -277,7 +277,14 @@ func skillToolDescription(reg *skill.Registry) string {
 				if s.Source == skill.SourceBuiltin {
 					continue // 内置的不占篇幅
 				}
-				fmt.Fprintf(&sb, "- %s: %s\n", s.Name, skillDescOf(s))
+				fmt.Fprintf(&sb, "- %s: %s", s.Name, skillDescOf(s))
+				if s.WhenToUse != "" {
+					fmt.Fprintf(&sb, "（适用时机：%s）", s.WhenToUse)
+				}
+				if tools := s.AllowedToolList(); len(tools) > 0 {
+					fmt.Fprintf(&sb, " [推荐工具: %s]", strings.Join(tools, ", "))
+				}
+				sb.WriteByte('\n')
 			}
 		}
 	}
@@ -352,7 +359,12 @@ func listSkills(workDir string, reg *skill.Registry) string {
 				if err != nil {
 					continue
 				}
-				merged[name] = "- " + name + ": " + extractSkillDesc(string(data)) + "（项目）"
+				s := skill.Parse(name, "", string(data), skill.SourceProject)
+				line := "- " + s.Name + ": " + skillDescOf(s)
+				if s.WhenToUse != "" {
+					line += "（适用时机：" + s.WhenToUse + "）"
+				}
+				merged[s.Name] = line + "（项目）"
 			}
 		}
 	}
@@ -387,7 +399,7 @@ func extractSkillDesc(content string) string {
 	return ""
 }
 
-// readProjectSkill 读取会话项目目录下的 <状态目录>/commands/<name>.md（状态目录默认 .yume）。
+// readProjectSkill 读取会话项目目录下的 <状态目录>/commands/<name>.md（剥离 YAML frontmatter）。
 // 文件不存在返回 ok=false；名称做路径消毒（防 "../" 逃逸）。
 func readProjectSkill(workDir, name, args string) (string, bool) {
 	if workDir == "" || name == "" || strings.ContainsAny(name, `/\`) || name == ".." || name == "." {
@@ -398,7 +410,8 @@ func readProjectSkill(workDir, name, args string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return strings.ReplaceAll(string(data), "$ARGUMENTS", args), true
+	s := skill.Parse(name, path, string(data), skill.SourceProject)
+	return strings.ReplaceAll(s.Content, "$ARGUMENTS", args), true
 }
 
 // ---------- Cron 工具 ----------

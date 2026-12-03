@@ -136,6 +136,11 @@ type ToolDef struct {
 	// 模式只自动放行只读工具和编辑类工具；shell、代码执行、网络等工具在
 	// 该模式下仍需确认。内置的 Write/Edit/NotebookEdit 已标记。
 	FileEdit bool
+
+	// Deferred 为 true 时该工具采用延迟加载（Deferred Tool Search）：
+	// 初始请求不发送完整入参 schema，模型通过内置 tool_search 按需检索并激活，
+	// 适合接入大量 MCP 工具时大幅节省上下文 token。
+	Deferred bool
 }
 
 // toLoopEntry 将公开 ToolDef 统一转换为 internal/loop.ToolEntry，确保主循环、
@@ -153,6 +158,7 @@ func toLoopEntry(name string, def ToolDef, inputSchema any) loop.ToolEntry {
 		Class:              def.Effect,
 		MaxResultSizeChars: def.MaxResultSizeChars,
 		InterruptBehavior:  def.InterruptMode,
+		Deferred:           def.Deferred,
 		ExecuteFn: func(ctx context.Context, input json.RawMessage) (string, error) {
 			return def.call(ctx, input)
 		},

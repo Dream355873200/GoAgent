@@ -30,7 +30,11 @@ func GitCommitTool() goagent.ToolDef {
 			if strings.TrimSpace(in.Message) == "" {
 				return "", errGitMsgEmpty
 			}
+			sb := sandboxOf(ctx)
 			dir := workDirOrDot(ctx)
+			if sb != nil && sb.CommandDir() != "" {
+				dir = sb.CommandDir()
+			}
 			parent := ctx.Context
 			if parent == nil {
 				parent = context.Background()
@@ -39,6 +43,10 @@ func GitCommitTool() goagent.ToolDef {
 			defer cancel()
 
 			run := func(args ...string) (string, error) {
+				if es, ok := sb.(goagent.ExecSession); ok {
+					out, err := es.Exec(cctx, "git", args, dir)
+					return strings.TrimRight(string(out), "\r\n "), err
+				}
 				cmd := exec.CommandContext(cctx, "git", args...)
 				cmd.Dir = dir
 				out, err := cmd.CombinedOutput()

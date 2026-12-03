@@ -3,6 +3,8 @@ package goagent
 import (
 	"context"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -108,10 +110,203 @@ type SandboxSession interface {
 }
 
 // ExecSession 可选扩展接口（Tier 2+ 预留）：沙箱内执行命令。
-// Bash 工具 type-assert 此接口；沙箱未实现时回退本地 exec + CommandDir()。
-// Docker/容器沙箱实现此接口后，Bash 命令自动路由进沙箱。
+// Bash / Git / Grep 工具 type-assert 此接口；沙箱未实现时回退本地 exec + CommandDir()。
+// Docker/容器沙箱实现此接口后，命令自动路由进沙箱。
 type ExecSession interface {
 	Exec(ctx context.Context, name string, args []string, dir string) ([]byte, error)
+}
+
+// FSSession 可选扩展接口（基于 Go 1.25 os.Root 的内核级路径防穿透）：
+// DirSandbox 与 WorktreeSandbox 实现此接口，直接通过 *os.Root 执行文件读写与目录遍历，
+// 在内核层面杜绝符号链接（symlink）与 ".." 逃逸；工具优先 type-assert 本接口。
+type FSSession interface {
+	ReadFile(p string) ([]byte, error)
+	WriteFile(p string, data []byte, perm os.FileMode) error
+	Stat(p string) (os.FileInfo, error)
+	ReadDir(p string) ([]os.DirEntry, error)
+	MkdirAll(p string, perm os.FileMode) error
+	FS() fs.FS
+}
+
+// rootFSStore 管理一组按 FS 规则打开的 *os.Root（最长前缀匹配），并在 Close 时统一释放句柄。
+type rootFSStore struct {
+	primaryRoot string
+	primary     *os.Root
+	policy      Policy
+	roots       map[string]*os.Root // cleaned rule.Path -> *os.Root
+}
+
+func newRootFSStore(primaryRoot string, policy Policy) (*rootFSStore, error) {
+	primary, err := os.OpenRoot(primaryRoot)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: 打开 os.Root(%s) 失败: %w", primaryRoot, err)
+	}
+	s := &rootFSStore{
+		primaryRoot: filepath.Clean(primaryRoot),
+		primary:     primary,
+		policy:      policy,
+		roots:       map[string]*os.Root{filepath.Clean(primaryRoot): primary},
+	}
+	for _, r := range policy.FS {
+		if r.Access == FSNone || r.Path == "" {
+			continue
+		}
+		clean := filepath.Clean(r.Path)
+		if _, ok := s.roots[clean]; ok {
+			continue
+		}
+		if info, err := os.Stat(clean); err == nil && info.IsDir() {
+			if rt, err := os.OpenRoot(clean); err == nil {
+				s.roots[clean] = rt
+			}
+		}
+	}
+	return s, nil
+}
+
+func (s *rootFSStore) close() {
+	if s == nil {
+		return
+	}
+	for k, rt := range s.roots {
+		if rt != nil {
+			_ = rt.Close()
+		}
+		delete(s.roots, k)
+	}
+	s.primary = nil
+}
+
+func (s *rootFSStore) resolveTarget(p string, op FSOp) (*os.Root, string, string, error) {
+	var abs string
+	if p == "" {
+		abs = s.primaryRoot
+	} else if filepath.IsAbs(p) {
+		abs = filepath.Clean(p)
+	} else {
+		abs = filepath.Clean(filepath.Join(s.primaryRoot, p))
+	}
+	if err := checkPath(s.policy.FS, abs, op); err != nil {
+		return nil, "", "", err
+	}
+	// 选最长匹配的已打开 *os.Root（确保处于允许的前缀树内）。
+	var bestPath string
+	var bestRoot *os.Root
+	for rp, rt := range s.roots {
+		if rt != nil && pathContains(rp, abs) && len(rp) > len(bestPath) {
+			bestPath = rp
+			bestRoot = rt
+		}
+	}
+	if bestRoot == nil {
+		return nil, "", "", fmt.Errorf("sandbox: 拒绝访问 %s（无匹配的受控根目录）", abs)
+	}
+	rel, err := filepath.Rel(bestPath, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, "", "", fmt.Errorf("sandbox: 路径 %s 越出沙箱根 %s", abs, bestPath)
+	}
+	return bestRoot, rel, abs, nil
+}
+
+// checkNoSymlinkEscape 校验路径（及其已存在的父目录）经符号链接解析后仍在允许策略内。
+func (s *rootFSStore) checkNoSymlinkEscape(abs string, op FSOp) error {
+	// 向上找到最深的已存在路径进行 EvalSymlinks。
+	cur := abs
+	var tail []string
+	for {
+		realPath, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			target := realPath
+			for i := len(tail) - 1; i >= 0; i-- {
+				target = filepath.Join(target, tail[i])
+			}
+			// 将 primaryRoot 自身也做一次 EvalSymlinks（兼容 macOS /var -> /private/var 等系统链接）。
+			if err := checkPath(s.evalRules(), target, op); err != nil {
+				return fmt.Errorf("sandbox: 拒绝访问 %s（符号链接指向允许目录之外）", abs)
+			}
+			return nil
+		}
+		if !os.IsNotExist(err) {
+			return nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func (s *rootFSStore) evalRules() []FSRule {
+	out := make([]FSRule, 0, len(s.policy.FS)*2)
+	for _, r := range s.policy.FS {
+		out = append(out, r)
+		if realP, err := filepath.EvalSymlinks(r.Path); err == nil && realP != r.Path {
+			out = append(out, FSRule{Path: realP, Access: r.Access})
+		}
+	}
+	return out
+}
+
+func (s *rootFSStore) ReadFile(p string) ([]byte, error) {
+	rt, rel, _, err := s.resolveTarget(p, OpRead)
+	if err != nil {
+		return nil, err
+	}
+	return rt.ReadFile(rel)
+}
+
+func (s *rootFSStore) WriteFile(p string, data []byte, perm os.FileMode) error {
+	rt, rel, _, err := s.resolveTarget(p, OpWrite)
+	if err != nil {
+		return err
+	}
+	if dir := filepath.Dir(rel); dir != "." && dir != "" {
+		if err := rt.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	return rt.WriteFile(rel, data, perm)
+}
+
+func (s *rootFSStore) Stat(p string) (os.FileInfo, error) {
+	rt, rel, _, err := s.resolveTarget(p, OpRead)
+	if err != nil {
+		return nil, err
+	}
+	return rt.Stat(rel)
+}
+
+func (s *rootFSStore) ReadDir(p string) ([]os.DirEntry, error) {
+	rt, rel, _, err := s.resolveTarget(p, OpRead)
+	if err != nil {
+		return nil, err
+	}
+	f, err := rt.Open(rel)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.ReadDir(-1)
+}
+
+func (s *rootFSStore) MkdirAll(p string, perm os.FileMode) error {
+	rt, rel, _, err := s.resolveTarget(p, OpWrite)
+	if err != nil {
+		return err
+	}
+	if rel == "." || rel == "" {
+		return nil
+	}
+	return rt.MkdirAll(rel, perm)
+}
+
+func (s *rootFSStore) FS() fs.FS {
+	if s == nil || s.primary == nil {
+		return nil
+	}
+	return s.primary.FS()
 }
 
 // NoopSandbox 显式选用的透传沙箱（效果等价于不配置）。

@@ -263,6 +263,26 @@ func parseFrontmatter(content string) (skillMeta, string) {
 	return meta, strings.TrimSpace(strings.Join(lines[end+1:], "\n"))
 }
 
+// AllowedToolList 将 AllowedTools（逗号分隔）解析为规范的工具名切片。
+func (s *Skill) AllowedToolList() []string {
+	if s == nil || strings.TrimSpace(s.AllowedTools) == "" {
+		return nil
+	}
+	parts := strings.Split(s.AllowedTools, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if name := strings.TrimSpace(p); name != "" {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+// Parse 解析单个 skill 文件内容（剥离 YAML frontmatter，提取 description / when-to-use / allowed-tools）。
+func Parse(name, filePath, content string, source Source) *Skill {
+	return loadSkill(name, filePath, content, source)
+}
+
 // loadSkill 从文件内容构建 Skill：frontmatter 提供元数据与剥离后的
 // 正文，description 缺省回落正文首行。
 func loadSkill(name, filePath, content string, source Source) *Skill {

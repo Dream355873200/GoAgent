@@ -144,6 +144,8 @@ type ToolEntry struct {
 	// InterruptBehavior 中断行为："cancel" 或 "block"。默认 "cancel"。
 	InterruptBehavior  string
 	MaxResultSizeChars int
+	// Deferred 延迟加载标记：true 时初始请求不下发完整 schema，经内置 tool_search 激活后下发。
+	Deferred bool
 }
 
 // Middleware 是循环内部的中间件接口。
@@ -288,6 +290,7 @@ type Loop struct {
 	toolIndex map[string]*ToolEntry
 	// toolSchemas 是各工具用于入参校验的 schema（nil 表示不校验）。
 	toolSchemas map[string]map[string]any
+	deferred    *deferredCatalog
 	// mu 保护 finalMessages：写方是 run goroutine（每轮末尾 + 结束
 	// defer），读方是事件消费 goroutine（EventDone 时 / 逐条持久化
 	// 时调 FinalMessages）——两个 goroutine 天然并发，没有锁就是
@@ -311,20 +314,29 @@ func New(cfg Config) *Loop {
 	if cfg.MaxTurns <= 0 {
 		cfg.MaxTurns = DefaultMaxTurns
 	}
-	idx := make(map[string]*ToolEntry, len(cfg.Tools))
-	for i := range cfg.Tools {
-		idx[cfg.Tools[i].Name] = &cfg.Tools[i]
+	dc := newDeferredCatalog(cfg.Tools)
+	allTools := cfg.Tools
+	if dc != nil {
+		// 确保内置 tool_search 元工具可被索引与校验。
+		searchEntry := dc.eager[len(dc.eager)-1]
+		if searchEntry.Name == toolSearchName {
+			allTools = append(append([]ToolEntry(nil), cfg.Tools...), searchEntry)
+		}
+	}
+	idx := make(map[string]*ToolEntry, len(allTools))
+	for i := range allTools {
+		idx[allTools[i].Name] = &allTools[i]
 	}
 	var schemas map[string]map[string]any
 	if !cfg.SkipInputValidation {
-		schemas = make(map[string]map[string]any, len(cfg.Tools))
-		for _, t := range cfg.Tools {
+		schemas = make(map[string]map[string]any, len(allTools))
+		for _, t := range allTools {
 			if s := schema.AsMap(t.InputSchema); s != nil {
 				schemas[t.Name] = s
 			}
 		}
 	}
-	return &Loop{cfg: cfg, toolIndex: idx, toolSchemas: schemas}
+	return &Loop{cfg: cfg, toolIndex: idx, toolSchemas: schemas, deferred: dc}
 }
 
 // logInfo 输出关键事件日志（每轮摘要、限流重试、后备切换、错误现场）。
@@ -536,9 +548,18 @@ func (l *Loop) run(ctx context.Context, input string, out chan<- Event) {
 		l.cfg.SessionID, activeProvider.Capabilities().ModelID, len(l.cfg.Tools),
 		len(state.messages), l.cfg.MaxTurns, l.cfg.Debug)
 
-	// 工具定义缓存 — 一次性构建，跨迭代复用。
-	// 对齐 Claude Code 的 toolUseContext.options.tools（不在循环内重建）。
-	toolDefs := buildToolDefs(l.cfg.Tools, activeProvider.Capabilities())
+	// 工具定义缓存 — 一次性构建，跨迭代复用；启用延迟工具发现时，仅在 tool_search 激活新工具或
+	// 切换后备模型时按需重建，非延迟工具前缀保持顺序稳定。
+	var toolDefs []provider.ToolDefinition
+	toolDefsVer := -1
+	rebuildTools := func(c provider.Capabilities) {
+		if l.deferred != nil {
+			toolDefs, toolDefsVer = l.deferred.buildDefs(c)
+		} else {
+			toolDefs = buildToolDefs(l.cfg.Tools, c)
+		}
+	}
+	rebuildTools(activeProvider.Capabilities())
 
 	// 等待 memory 加载完成，构建 system prompt。
 	<-memDone
@@ -654,6 +675,9 @@ mainLoop:
 			req.Model = l.cfg.Model
 		}
 		if caps.SupportsTools {
+			if l.deferred != nil && l.deferred.currentVersion() != toolDefsVer {
+				rebuildTools(caps)
+			}
 			req.Tools = toolDefs
 		}
 		if caps.SupportsCaching {
@@ -701,7 +725,7 @@ mainLoop:
 				if errors.As(err, &overloadErr) && l.cfg.Fallback != nil && !state.usingFallback {
 					activeProvider = l.cfg.Fallback
 					state.usingFallback = true
-					toolDefs = buildToolDefs(l.cfg.Tools, activeProvider.Capabilities())
+					rebuildTools(activeProvider.Capabilities())
 					l.logWarn("主模型过载，切换到后备模型 %s · turn=%d",
 						activeProvider.Capabilities().ModelID, state.turnCount+1)
 					out <- Event{Type: EvtProgress, Text: "主模型过载，切换到后备模型"}

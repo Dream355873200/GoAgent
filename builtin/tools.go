@@ -205,7 +205,13 @@ func executeRead(ctx goagent.Context, in ReadInput) (string, error) {
 		return "", fmt.Errorf("file_path 不能为空")
 	}
 
-	raw, err := os.ReadFile(in.FilePath)
+	var raw []byte
+	var err error
+	if fss, ok := sandboxOf(ctx).(goagent.FSSession); ok {
+		raw, err = fss.ReadFile(in.FilePath)
+	} else {
+		raw, err = os.ReadFile(in.FilePath)
+	}
 	if err != nil {
 		return "", fmt.Errorf("无法打开文件: %w", err)
 	}
@@ -336,31 +342,40 @@ func executeWrite(ctx goagent.Context, in WriteInput) (string, error) {
 		return "", fmt.Errorf("file_path 不能为空")
 	}
 
+	fss, hasFSS := sandboxOf(ctx).(goagent.FSSession)
+	statFile := os.Stat
+	readFile := os.ReadFile
+	if hasFSS {
+		statFile = fss.Stat
+		readFile = fss.ReadFile
+	}
+
 	// 覆盖保护：目标文件已存在但本会话没读过 → 拒绝并指路。
 	// 模型有最新视图时才允许覆盖（对齐 Claude Code 的安全语义）。
-	if _, err := os.Stat(in.FilePath); err == nil {
+	if _, err := statFile(in.FilePath); err == nil {
 		if !hasRead(ctx.SessionID, in.FilePath) {
 			return "", fmt.Errorf("%s 已存在但本会话未读取过——先 Read 它确认当前内容，再决定覆盖（防止凭印象覆盖丢失现有内容）", in.FilePath)
 		}
-		// 外部修改检测：磁盘内容 ≠ 会话上次 Read/Write 时的指纹 → 拒绝。
-		// 场景：用户在编辑器手工保存（或另一个 agent 改了同一文件）后，
-		// AI 凭 Read 过的旧印象 Write 整文件覆盖——外部修改会被静默抹掉。
-		// Read 校验（ContentMismatchedSinceRead）Edit 侧由 old_string 匹配
-		// 天然兜底；Write 是整文件替换没有匹配网，必须显式拦。
-		if cur, err := os.ReadFile(in.FilePath); err == nil && contentMismatchedSinceRead(ctx.SessionID, in.FilePath, string(cur)) {
+		if cur, err := readFile(in.FilePath); err == nil && contentMismatchedSinceRead(ctx.SessionID, in.FilePath, string(cur)) {
 			return "", fmt.Errorf("%s 在你上次 Read 之后被外部修改过（可能是用户在编辑器手工保存）——"+
 				"重新 Read 拿到最新内容后，把外部改动合并进你的版本再 Write（不要直接覆盖）", in.FilePath)
 		}
 	}
 
-	// 确保父目录存在。
-	dir := filepath.Dir(in.FilePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return "", fmt.Errorf("无法创建目录 %s: %w", dir, err)
-	}
+	if hasFSS {
+		if err := fss.WriteFile(in.FilePath, []byte(in.Content), 0644); err != nil {
+			return "", fmt.Errorf("写入文件失败: %w", err)
+		}
+	} else {
+		// 确保父目录存在。
+		dir := filepath.Dir(in.FilePath)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return "", fmt.Errorf("无法创建目录 %s: %w", dir, err)
+		}
 
-	if err := os.WriteFile(in.FilePath, []byte(in.Content), 0644); err != nil {
-		return "", fmt.Errorf("写入文件失败: %w", err)
+		if err := os.WriteFile(in.FilePath, []byte(in.Content), 0644); err != nil {
+			return "", fmt.Errorf("写入文件失败: %w", err)
+		}
 	}
 	// 写后仍标记已读（内容=模型刚写的，它有最新视图；同批后续 Edit 放行）
 	markWritten(ctx.SessionID, in.FilePath, in.Content)
@@ -414,7 +429,14 @@ func executeEdit(ctx goagent.Context, in EditInput) (string, error) {
 		return "", fmt.Errorf("%s 本会话尚未读取——先 Read 再 Edit（old_string 必须匹配文件最新内容，凭记忆编辑会失败）", in.FilePath)
 	}
 
-	content, err := os.ReadFile(in.FilePath)
+	fss, hasFSS := sandboxOf(ctx).(goagent.FSSession)
+	var content []byte
+	var err error
+	if hasFSS {
+		content, err = fss.ReadFile(in.FilePath)
+	} else {
+		content, err = os.ReadFile(in.FilePath)
+	}
 	if err != nil {
 		return "", fmt.Errorf("无法读取文件: %w", err)
 	}
@@ -440,7 +462,12 @@ func executeEdit(ctx goagent.Context, in EditInput) (string, error) {
 		newText = strings.Replace(text, in.OldString, in.NewString, 1)
 	}
 
-	if err := os.WriteFile(in.FilePath, []byte(newText), 0644); err != nil {
+	if hasFSS {
+		err = fss.WriteFile(in.FilePath, []byte(newText), 0644)
+	} else {
+		err = os.WriteFile(in.FilePath, []byte(newText), 0644)
+	}
+	if err != nil {
 		return "", fmt.Errorf("写入文件失败: %w", err)
 	}
 	// 改后仍标记已读（同批后续 Edit 放行——模型知道刚改的内容）

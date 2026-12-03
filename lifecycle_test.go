@@ -474,3 +474,44 @@ func TestGeneralPurposeDefaultsAndHTTPConsistency(t *testing.T) {
 		t.Fatalf("正确会话应成功作答, status=%d", okResp.StatusCode)
 	}
 }
+
+// TestM3_DeferredToolSearchActivation 验证 WithDeferredTools + tool_search 按需激活：
+// 初始请求只发非延迟工具 + tool_search，调 tool_search 后下一轮激活对应延迟工具并执行成功。
+func TestM3_DeferredToolSearchActivation(t *testing.T) {
+	var turn1Tools, turn2Tools []string
+	m := scripted.New(
+		scripted.Tools(scripted.ToolCall{ID: "s1", Name: "tool_search", Input: map[string]any{"query": "weather"}}).Expect(func(r *provider.Request) error {
+			for _, td := range r.Tools {
+				turn1Tools = append(turn1Tools, td.Name)
+			}
+			return nil
+		}),
+		scripted.Tools(scripted.ToolCall{ID: "w1", Name: "get_weather", Input: map[string]any{}}).Expect(func(r *provider.Request) error {
+			for _, td := range r.Tools {
+				turn2Tools = append(turn2Tools, td.Name)
+			}
+			return nil
+		}),
+		scripted.Text("sunny"),
+	)
+	app := New(
+		WithProvider(m),
+		WithDeferredTools(1),
+		WithNamedTools(
+			QuickReadOnlyTool("eager_tool", "always loaded", func(Context, struct{}) (string, error) { return "e", nil }, struct{}{}),
+			QuickReadOnlyTool("get_weather", "query city weather forecast", func(Context, struct{}) (string, error) { return "25C", nil }, struct{}{}),
+			QuickReadOnlyTool("send_email", "send email message", func(Context, struct{}) (string, error) { return "sent", nil }, struct{}{}),
+		),
+	)
+	res, err := app.Execute(context.Background(), "check weather")
+	if err != nil || res.FinalText != "sunny" {
+		t.Fatalf("Execute 失败: res=%+v err=%v", res, err)
+	}
+	if strings.Join(turn1Tools, ",") != "eager_tool,tool_search" {
+		t.Fatalf("第 1 轮应只下发非延迟工具与 tool_search, got %v", turn1Tools)
+	}
+	if strings.Join(turn2Tools, ",") != "eager_tool,tool_search,get_weather" {
+		t.Fatalf("第 2 轮应在前缀不变的前提下追加激活的 get_weather, got %v", turn2Tools)
+	}
+	m.AssertDone(t)
+}

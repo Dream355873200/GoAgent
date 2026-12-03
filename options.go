@@ -83,6 +83,7 @@ type limitConfig struct {
 
 type toolConfig struct {
 	builtinTools      bool
+	deferredThreshold int // >0 时超出该数量的后续工具（如 MCP 工具）自动标为 Deferred，经 tool_search 按需激活
 	namedTools        []NamedTool
 	toolKits          []ToolKit
 	subAgentDefs      []agent.Definition
@@ -459,6 +460,16 @@ func WithMaxConcurrency(n int) Option {
 func WithSessionResolver(fn func(sessionID string) SessionProfile) Option {
 	return optionFunc(func(c *appConfig) {
 		c.sessionResolverFn = fn
+	})
+}
+
+// WithDeferredTools 启用延迟工具发现（Deferred Tool Search）：当本次运行注册的工具总数
+// 超过 threshold（且 >0）时，超出部分的工具自动转为延迟加载——初始请求不下发其完整 schema，
+// 模型通过内置 tool_search 按关键词按需检索并激活，大幅节省多 MCP Server 场景的上下文开销。
+// 单个工具也可在 ToolDef.Deferred = true 上显式标记。
+func WithDeferredTools(threshold int) Option {
+	return optionFunc(func(c *appConfig) {
+		c.deferredThreshold = threshold
 	})
 }
 

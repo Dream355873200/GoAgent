@@ -61,6 +61,9 @@ type Metadata struct {
 	Tags []string `json:"tags,omitempty"`
 	// Custom 是自定义键值对。
 	Custom map[string]string `json:"custom,omitempty"`
+	// ParentSessionID / ForkedAtUID 记录会话从哪个父会话及消息 UID 分叉而来（Fork）。
+	ParentSessionID string `json:"parent_session_id,omitempty"`
+	ForkedAtUID     string `json:"forked_at_uid,omitempty"`
 }
 
 // Session 表示一个 agent 会话。
@@ -121,6 +124,9 @@ func NewSessionWithID(id string) *Session {
 // AddMessage 向会话添加一条消息。
 func (s *Session) AddMessage(msg message.Message) {
 	s.Messages = append(s.Messages, msg)
+	if msg.Role == message.RoleAssistant && !msg.IsMeta {
+		s.TurnCount++
+	}
 	s.UpdatedAt = time.Now()
 }
 

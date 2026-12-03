@@ -25,42 +25,51 @@ func Restore(storage *Storage, sessionID string) (*Session, error) {
 
 	for _, record := range records {
 		switch record.Type {
-		case RecordMessage:
-			var msg message.Message
-			if err := json.Unmarshal(record.Data, &msg); err != nil {
-				continue // 跳过损坏的消息记录，不让一条坏记录拖垮整个会话
-			}
-			session.Messages = append(session.Messages, msg)
+			case RecordMessage:
+				var msg message.Message
+				if err := json.Unmarshal(record.Data, &msg); err != nil {
+					continue // 跳过损坏的消息记录，不让一条坏记录拖垮整个会话
+				}
+				session.Messages = append(session.Messages, msg)
+				if msg.Role == message.RoleAssistant && !msg.IsMeta {
+					session.TurnCount++
+				}
 
-		case RecordMetadata:
-			var meta Metadata
-			if err := json.Unmarshal(record.Data, &meta); err != nil {
-				return nil, fmt.Errorf("解析元数据记录失败: %w", err)
-			}
-			session.Metadata = meta
+			case RecordMetadata:
+				var meta Metadata
+				if err := json.Unmarshal(record.Data, &meta); err != nil {
+					return nil, fmt.Errorf("解析元数据记录失败: %w", err)
+				}
+				session.Metadata = meta
 
-		case RecordState:
-			var stateMap map[string]string
-			if err := json.Unmarshal(record.Data, &stateMap); err != nil {
-				continue // 跳过无效的状态记录
-			}
-			switch stateMap["state"] {
-			case "idle":
-				session.State = StateIdle
-			case "running":
-				session.State = StateRunning
-			case "completed":
-				session.State = StateCompleted
-			case "suspended":
-				session.State = StateSuspended
-			}
+			case RecordState:
+				var stateMap map[string]string
+				if err := json.Unmarshal(record.Data, &stateMap); err != nil {
+					continue // 跳过无效的状态记录
+				}
+				switch stateMap["state"] {
+				case "idle":
+					session.State = StateIdle
+				case "running":
+					session.State = StateRunning
+				case "requires_action":
+					session.State = StateRequiresAction
+				case "completed":
+					session.State = StateCompleted
+				case "suspended":
+					session.State = StateSuspended
+				}
 
-		case RecordCheckpoint:
-			// 挂起点检查记录：只保留最后一条（最新执行位置才是恢复点）。
-			var cp Checkpoint
-			if err := json.Unmarshal(record.Data, &cp); err == nil {
-				session.LastCheckpoint = &cp
-			}
+			case RecordCheckpoint:
+				// 挂起点检查记录：只保留最后一条（Cleared 墓碑清空挂起态）。
+				var cp Checkpoint
+				if err := json.Unmarshal(record.Data, &cp); err == nil {
+					if cp.Cleared {
+						session.LastCheckpoint = nil
+					} else {
+						session.LastCheckpoint = &cp
+					}
+				}
 
 		case RecordBoundary:
 			// 边界记录作为特殊消息处理。

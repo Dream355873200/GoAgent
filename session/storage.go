@@ -48,17 +48,32 @@ type Record struct {
 
 // Storage 管理会话的 JSONL 持久化。
 //
-// 同一进程内的写入串行化并逐条 fsync；读取不限制单行长度，损坏的行
-// （例如进程被杀时写了一半的末行）被跳过，不会让整个会话不可读。
+// 采用按 sessionID 分片锁（独立会话可完全并发读写与 fsync，同会话的 Write/ReadAll/Delete/Rewrite
+// 严格串行化）；读取不限制单行长度，损坏的行被跳过，不会让整个会话不可读。
 // 会话 ID 必须能安全地作为文件名（见 internal/safename），否则拒绝。
 type Storage struct {
-	dir string // 存储目录
-	mu  sync.Mutex
+	dir     string // 存储目录
+	locksMu sync.Mutex
+	locks   map[string]*sync.RWMutex
 }
 
 // NewStorage 创建一个新的存储管理器。
 func NewStorage(dir string) *Storage {
-	return &Storage{dir: dir}
+	return &Storage{dir: dir, locks: make(map[string]*sync.RWMutex)}
+}
+
+func (s *Storage) lockFor(sessionID string) *sync.RWMutex {
+	s.locksMu.Lock()
+	defer s.locksMu.Unlock()
+	if s.locks == nil {
+		s.locks = make(map[string]*sync.RWMutex)
+	}
+	l := s.locks[sessionID]
+	if l == nil {
+		l = &sync.RWMutex{}
+		s.locks[sessionID] = l
+	}
+	return l
 }
 
 // sessionPath 返回会话文件的路径；会话 ID 不合法（含路径分隔符、".."
@@ -78,8 +93,9 @@ func (s *Storage) Write(sessionID string, record Record) error {
 		return fmt.Errorf("序列化记录失败: %w", err)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	l := s.lockFor(sessionID)
+	l.Lock()
+	defer l.Unlock()
 	if err := os.MkdirAll(s.dir, 0755); err != nil {
 		return fmt.Errorf("创建存储目录失败: %w", err)
 	}
@@ -96,6 +112,56 @@ func (s *Storage) Write(sessionID string, record Record) error {
 		return fmt.Errorf("同步会话文件失败: %w", err)
 	}
 	return f.Close()
+}
+
+// RewriteRecords 原子重写指定会话的全部记录（供 Rewind / Fork 使用）。
+func (s *Storage) RewriteRecords(sessionID string, records []Record) error {
+	path, err := s.sessionPath(sessionID)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	for _, r := range records {
+		b, err := json.Marshal(r)
+		if err != nil {
+			return fmt.Errorf("序列化记录失败: %w", err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+
+	l := s.lockFor(sessionID)
+	l.Lock()
+	defer l.Unlock()
+	if err := os.MkdirAll(s.dir, 0755); err != nil {
+		return fmt.Errorf("创建存储目录失败: %w", err)
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("创建临时会话文件失败: %w", err)
+	}
+	if _, err := f.Write(buf.Bytes()); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("写入临时会话文件失败: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return fmt.Errorf("同步临时会话文件失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	// Windows 上 Rename 到已存在文件前需先移除旧目标（或直接覆盖，Go os.Rename 在 Windows MoveFileEx 支持替换，
+	// 失败时兜底直接截断写回）。
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return os.WriteFile(path, buf.Bytes(), 0644)
+	}
+	return nil
 }
 
 // WriteMessage 写入一条消息记录。
@@ -141,14 +207,23 @@ func (s *Storage) WriteState(sessionID string, state State) error {
 // 消息历史本来就在 JSONL 里逐条落盘——checkpoint 只补「执行位置 +
 // 挂起原因」，resume = RunWithHistory(历史) + 从此处继续。
 type Checkpoint struct {
-	// Reason 挂起原因（approval/user）。
+	// Reason 挂起原因（approval/user）；Cleared 为 true 时表示已恢复/清除。
 	Reason string `json:"reason"`
 	// Turn 挂起时的轮次（已完成轮数）。
 	Turn int `json:"turn"`
+	// MessageUID 挂起时最后一条已提交消息的 UID（跨进程重启恢复锚点）。
+	MessageUID string `json:"message_uid,omitempty"`
 	// PendingStep 挂起时未完成的那步描述（如待审批的工具调用）。
 	PendingStep string `json:"pending_step,omitempty"`
+	// Cleared 标记此前挂起已解除（ClearCheckpoint 写入墓碑记录）。
+	Cleared bool `json:"cleared,omitempty"`
 	// CreatedAt 挂起发生时间（Unix 毫秒）。
 	CreatedAt int64 `json:"created_at"`
+}
+
+// ClearCheckpoint 清除会话的挂起检查点（恢复完成或会话结束时调用）。
+func (s *Storage) ClearCheckpoint(sessionID string) error {
+	return s.WriteCheckpoint(sessionID, Checkpoint{Cleared: true})
 }
 
 // WriteCheckpoint 写入一条挂起点检查记录（覆盖语义：ReadLastCheckpoint
@@ -184,18 +259,23 @@ func (s *Storage) ReadLastCheckpoint(sessionID string) (*Checkpoint, error) {
 		if err := json.Unmarshal(records[i].Data, &cp); err != nil {
 			return nil, fmt.Errorf("解析 checkpoint 记录失败: %w", err)
 		}
+		if cp.Cleared {
+			return nil, nil
+		}
 		return &cp, nil
 	}
 	return nil, nil
 }
 
-// ReadAll 读取会话文件的所有记录。无法解析的行被跳过（写了一半的末行、
-// 外部损坏），其余记录照常返回。
+// ReadAll 读取会话文件的所有记录（按 sessionID 持读锁）。无法解析的行被跳过。
 func (s *Storage) ReadAll(sessionID string) ([]Record, error) {
 	path, err := s.sessionPath(sessionID)
 	if err != nil {
 		return nil, err
 	}
+	l := s.lockFor(sessionID)
+	l.RLock()
+	defer l.RUnlock()
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("打开会话文件失败: %w", err)
@@ -263,13 +343,20 @@ func (s *Storage) ListSessions() ([]string, error) {
 	return sessions, nil
 }
 
-// Delete 删除指定会话的存储文件。
+// Delete 删除指定会话的存储文件（按 sessionID 持写锁）。
 func (s *Storage) Delete(sessionID string) error {
 	path, err := s.sessionPath(sessionID)
 	if err != nil {
 		return err
 	}
-	return os.Remove(path)
+	l := s.lockFor(sessionID)
+	l.Lock()
+	err = os.Remove(path)
+	l.Unlock()
+	s.locksMu.Lock()
+	delete(s.locks, sessionID)
+	s.locksMu.Unlock()
+	return err
 }
 
 // Exists 检查指定会话是否存在（会话 ID 不合法时为 false）。
