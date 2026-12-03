@@ -39,7 +39,7 @@ func Run(app *goagent.App) {
 	goagent.SetAskUserCallback(asker.Ask)
 
 	if app.Sessions() == nil {
-		app.SetSessionManager(session.NewManager(session.NewFileStore(statedir.Join("", "sessions"))))
+		app.SetSessionManager(session.NewManager(session.NewFileStore(statedir.JoinNamed(app.StateDir(), "", "sessions"))))
 	}
 	runner := &agentRunnerAdapter{app: app, sessMgr: app.Sessions()}
 	if sessID, err := runner.sessMgr.Create(context.Background(), nil); err == nil {

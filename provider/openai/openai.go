@@ -142,15 +142,16 @@ func envDuration(key string, def time.Duration) time.Duration {
 
 // chatRequest 是 OpenAI Chat Completions API 的请求体。
 type chatRequest struct {
-	Model           string         `json:"model"`
-	Messages        []chatMessage  `json:"messages"`
-	Tools           []chatTool     `json:"tools,omitempty"`
-	MaxTokens       int            `json:"max_tokens,omitempty"`
-	Stream          bool           `json:"stream"`
-	StreamOptions   *streamOptions `json:"stream_options,omitempty"` // 仅流式请求可带，非流式带上会被官方 API 拒绝
-	Temperature     *float64       `json:"temperature,omitempty"`
-	ReasoningEffort string         `json:"reasoning_effort,omitempty"` // 思考强度（按模型家族翻译，见 thinking.go）
-	EnableThinking  *bool          `json:"enable_thinking,omitempty"`  // 开关型模型（GLM/Qwen）的思考开关
+	Model               string         `json:"model"`
+	Messages            []chatMessage  `json:"messages"`
+	Tools               []chatTool     `json:"tools,omitempty"`
+	MaxTokens           int            `json:"max_tokens,omitempty"`
+	MaxCompletionTokens int            `json:"max_completion_tokens,omitempty"`
+	Stream              bool           `json:"stream"`
+	StreamOptions       *streamOptions `json:"stream_options,omitempty"` // 仅流式请求可带，非流式带上会被官方 API 拒绝
+	Temperature         *float64       `json:"temperature,omitempty"`
+	ReasoningEffort     string         `json:"reasoning_effort,omitempty"` // 思考强度（按模型家族翻译，见 thinking.go）
+	EnableThinking      *bool          `json:"enable_thinking,omitempty"`  // 开关型模型（GLM/Qwen）的思考开关
 
 	// imgFormat 是组装本请求图片时使用的编码记忆值，供图片 4xx 自适应判断。
 	imgFormat string
@@ -489,7 +490,11 @@ func (p *Provider) buildChatRequest(req *provider.Request, stream bool) chatRequ
 		cr.StreamOptions = &streamOptions{IncludeUsage: true}
 	}
 	if req.MaxTokens > 0 {
-		cr.MaxTokens = req.MaxTokens
+		if usesMaxCompletionTokens(model) {
+			cr.MaxCompletionTokens = req.MaxTokens
+		} else {
+			cr.MaxTokens = req.MaxTokens
+		}
 	}
 
 	// 思考强度：按模型家族翻译（ThinkingLevels 声明档位，resolveThinking
@@ -943,10 +948,24 @@ func (p *Provider) toolImagesOff(model string) bool {
 	return p.toolImgOff[key]
 }
 
-// requestHasImage 请求中是否存在待发送的内联图片。
+// usesMaxCompletionTokens 判断模型是否要求使用 max_completion_tokens 而非 max_tokens
+// （OpenAI o1/o3/o4/gpt-5/gpt-6 系列官方端点传 max_tokens 会直接返回 HTTP 400）。
+func usesMaxCompletionTokens(model string) bool {
+	m := strings.ToLower(model)
+	if idx := strings.LastIndex(m, "/"); idx >= 0 {
+		m = m[idx+1:]
+	}
+	return strings.HasPrefix(m, "o1") || strings.HasPrefix(m, "o3") || strings.HasPrefix(m, "o4") ||
+		strings.HasPrefix(m, "gpt-5") || strings.HasPrefix(m, "gpt-6")
+}
+
+// requestHasImage 请求中是否存在待发送的内联图片（含用户消息 image 块与工具结果内嵌图片）。
 func requestHasImage(msgs []message.Message) bool {
 	for _, msg := range msgs {
 		for _, block := range msg.Content {
+			if block.Type == "image" && block.Data != "" {
+				return true
+			}
 			if block.Type == "tool_result" && strings.HasPrefix(block.Text, "[IMAGE ") {
 				return true
 			}
@@ -1110,13 +1129,45 @@ func (p *Provider) toOpenAIMessages(imgFormat string, toolImgs bool, systemPromp
 			Role: string(msg.Role),
 		}
 
-		// 思考不回传历史：OpenAI 兼容 API 无思考块，此前用 <thinking> 标签
-		// 包裹回填，实测会教模型模仿该格式把手写思考混进 content（泄漏进
-		// 正文），且智谱/DeepSeek 官方均建议 reasoning 不进下一轮上下文。
-		// 正文里的伪标签块（历史会话已落盘的泄漏残留）就地清洗。
-		text := stripThinkTags(message.ExtractText(msg))
-		if text != "" {
-			openaiMsg.Content = text
+		// 若用户消息包含多模态 image 块，按 OpenAI content-parts 数组编码发送，
+		// 避免像之前只调 ExtractText 那样静默丢失用户上传的图片。
+		if msg.Role == message.RoleUser && hasImageBlock(msg.Content) {
+			var parts []chatContentPart
+			for _, block := range msg.Content {
+				switch block.Type {
+				case "text":
+					if t := stripThinkTags(block.Text); t != "" {
+						parts = append(parts, chatContentPart{Type: "text", Text: t})
+					}
+				case "image":
+					if block.Data != "" {
+						media := block.MediaType
+						if media == "" {
+							media = "image/png"
+						}
+						url := "data:" + media + ";base64," + block.Data
+						if imgFormat == "base64" {
+							url = block.Data
+						}
+						parts = append(parts, chatContentPart{
+							Type:     "image_url",
+							ImageURL: &chatImageURL{URL: url},
+						})
+					}
+				}
+			}
+			if len(parts) > 0 {
+				openaiMsg.Content = parts
+			}
+		} else {
+			// 思考不回传历史：OpenAI 兼容 API 无思考块，此前用 <thinking> 标签
+			// 包裹回填，实测会教模型模仿该格式把手写思考混进 content（泄漏进
+			// 正文），且智谱/DeepSeek 官方均建议 reasoning 不进下一轮上下文。
+			// 正文里的伪标签块（历史会话已落盘的泄漏残留）就地清洗。
+			text := stripThinkTags(message.ExtractText(msg))
+			if text != "" {
+				openaiMsg.Content = text
+			}
 		}
 
 		// 处理工具调用（assistant 消息）。
@@ -1147,6 +1198,15 @@ func (p *Provider) toOpenAIMessages(imgFormat string, toolImgs bool, systemPromp
 	// 收尾：仍有未应答的 tool_calls（历史末尾被压缩截断）→ 补占位
 	flushPendingToolResults()
 	return result
+}
+
+func hasImageBlock(blocks []message.ContentBlock) bool {
+	for _, b := range blocks {
+		if b.Type == "image" && b.Data != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // sanitizeToolCallArgs 校验流式拼接出的 tool_use 参数：非法 JSON（模型输出

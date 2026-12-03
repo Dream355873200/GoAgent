@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -75,16 +76,24 @@ type App struct {
 	mcpClients  []*mcp.Client         // MCP 客户端列表
 
 	// runtimes 是各会话跨运行常驻的状态：sessionID → *sessionRuntime（见
-	// sessionruntime.go；CloseSession 释放）。
-	runtimes sync.Map
+	// sessionruntime.go；闲置超时或 CloseSession 释放）。
+	runtimes         sync.Map
+	lastRuntimeSweep atomic.Int64 // UnixNano，限制清扫频率
+
+	// 生命周期管理（见 Close）：baseCtx 派生给所有进行中运行，Close 时统一取消
+	// 并等待在途运行收尾。
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	activeRuns sync.WaitGroup
+	closeOnce  sync.Once
+	closed     atomic.Bool
 
 	// Pipeline DAG 编排（可选）
 	pipelineCfg *PipelineConfig // UsePipeline 保存的配置；每次 RunPipeline 新建运行实例
 
 	// HTTP/WebSocket 处理器（可选）
-	askUserHandler     *AskUserHandler     // 异步提问处理器
-	planConfirmHandler *PlanConfirmHandler // 异步计划确认处理器
-	interruptHandler   *InterruptHandler   // 中断处理器
+	askUserHandler   *AskUserHandler   // 异步提问处理器
+	interruptHandler *InterruptHandler // 中断处理器
 
 	// 可观测性子系统
 	costTracker      *cost.Tracker            // 成本追踪器
@@ -131,9 +140,12 @@ type registeredTool struct {
 
 // New creates a new App with the given options.
 func New(opts ...Option) *App {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	app := &App{
-		tools:  make(map[string]*registeredTool),
-		config: defaultConfig(),
+		tools:      make(map[string]*registeredTool),
+		config:     defaultConfig(),
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
 	}
 	app.permModeOverride.Store(-1) // -1 = 未覆写，沿用构造配置
 	for _, opt := range opts {
@@ -184,22 +196,24 @@ func New(opts ...Option) *App {
 		app.hooksMgr.Register(h)
 	}
 
-	// 后台任务系统（WithBgTaskTools 启用时才初始化）。
-	if app.config.enableBgTaskTools {
+	// 后台任务系统（WithBgTaskTools 或 WithBgTaskStore 启用时初始化）。
+	if app.config.enableBgTaskTools || app.config.bgTaskStore != nil {
 		var store bgtask.StoreInterface
 		if app.config.bgTaskStore != nil {
 			store = app.config.bgTaskStore
 			// 自定义存储不是内置 Manager 时，终态通知等依赖 Manager 的能力不可用。
 			app.bgTaskMgr, _ = store.(*bgtask.Manager)
 		} else {
-			app.bgTaskMgr = bgtask.NewManager("")
+			app.bgTaskMgr = bgtask.NewManager(app.stateDirJoin("", "tasks"))
 			store = app.bgTaskMgr
 		}
 		app.bgTaskStore = store
-		if bgTaskToolsProvider != nil {
-			app.useToolsSkipDuplicates(bgTaskToolsProvider(store)...)
-		} else {
-			app.logger.Warn("goagent: WithBgTaskTools 已启用但未检测到 builtin 包（请加空白导入 _ \"github.com/Dream355873200/GoAgent/builtin\"），后台任务工具未注册")
+		if app.config.enableBgTaskTools {
+			if bgTaskToolsProvider != nil {
+				app.useToolsSkipDuplicates(bgTaskToolsProvider(store)...)
+			} else {
+				app.logger.Warn("goagent: WithBgTaskTools 已启用但未检测到 builtin 包（请加空白导入 _ \"github.com/Dream355873200/GoAgent/builtin\"），后台任务工具未注册")
+			}
 		}
 		// 终态自动通知进主循环：任务完成/失败/终止 → steering queue
 		// 车道注入（RunSession 结束后自动续跑，模型立即知晓结果并跟进，
@@ -217,17 +231,19 @@ func New(opts ...Option) *App {
 		}
 	}
 
-	// Task 系统（WithTaskTools 启用时才初始化）。
-	if app.config.enableTaskTools {
+	// Task 系统（WithTaskTools 或 WithTaskStore 启用时初始化）。
+	if app.config.enableTaskTools || app.config.taskStore != nil {
 		if app.config.taskStore != nil {
 			app.taskStore = app.config.taskStore
 		} else {
 			app.taskStore = task.NewStore()
 		}
-		if taskToolsProvider != nil {
-			app.useToolsSkipDuplicates(taskToolsProvider(app.taskStore)...)
-		} else {
-			app.logger.Warn("goagent: WithTaskTools 已启用但未检测到 builtin 包（请加空白导入 _ \"github.com/Dream355873200/GoAgent/builtin\"），Task 工具未注册")
+		if app.config.enableTaskTools {
+			if taskToolsProvider != nil {
+				app.useToolsSkipDuplicates(taskToolsProvider(app.taskStore)...)
+			} else {
+				app.logger.Warn("goagent: WithTaskTools 已启用但未检测到 builtin 包（请加空白导入 _ \"github.com/Dream355873200/GoAgent/builtin\"），Task 工具未注册")
+			}
 		}
 	}
 
@@ -250,17 +266,19 @@ func New(opts ...Option) *App {
 		}
 	}
 
-	// Plan 系统（WithPlanTools 启用时才初始化）。
-	if app.config.enablePlanTools {
+	// Plan 系统（WithPlanTools 或 WithPlanStore 启用时初始化）。
+	if app.config.enablePlanTools || app.config.planStore != nil {
 		if app.config.planStore != nil {
 			app.planMgr = app.config.planStore
 		} else {
-			app.planMgr = plan.NewManager(statedir.Join("", "plans"))
+			app.planMgr = plan.NewManager(app.stateDirJoin("", "plans"))
 		}
-		if planToolsProvider != nil {
-			app.useToolsSkipDuplicates(planToolsProvider(app.planMgr)...)
-		} else {
-			app.logger.Warn("goagent: WithPlanTools 已启用但未检测到 builtin 包（请加空白导入 _ \"github.com/Dream355873200/GoAgent/builtin\"），Plan 工具未注册")
+		if app.config.enablePlanTools {
+			if planToolsProvider != nil {
+				app.useToolsSkipDuplicates(planToolsProvider(app.planMgr)...)
+			} else {
+				app.logger.Warn("goagent: WithPlanTools 已启用但未检测到 builtin 包（请加空白导入 _ \"github.com/Dream355873200/GoAgent/builtin\"），Plan 工具未注册")
+			}
 		}
 	}
 
@@ -291,7 +309,10 @@ func New(opts ...Option) *App {
 		}
 	}
 
-	// 注册 ToolKit 工具（WithToolKits）。
+	// 注册直接传入的工具（WithNamedTools / WithToolKits）。
+	if len(app.config.namedTools) > 0 {
+		app.useToolsSkipDuplicates(app.config.namedTools...)
+	}
 	for _, kit := range app.config.toolKits {
 		app.useToolsSkipDuplicates(kit.Tools()...)
 	}
@@ -312,10 +333,7 @@ func bgTaskDoneText(t bgtask.TaskState) string {
 	}
 	switch t.Status {
 	case bgtask.StatusCompleted:
-		preview := t.Result
-		if len(preview) > 300 {
-			preview = preview[:300] + "…"
-		}
+		preview := truncateBytes(t.Result, 300)
 		if preview == "" {
 			return fmt.Sprintf("后台任务「%s」已完成（task_id=%s），完整输出可用 TaskOutput 工具获取。", desc, t.ID)
 		}
@@ -475,9 +493,13 @@ func RegisterAskToolsProvider(fn func() []NamedTool) {
 // 每次调用创建新的独立会话。如需多轮对话请使用 RunSession 或 RunWithHistory。
 func (a *App) Run(ctx context.Context, input string) <-chan Event {
 	events := make(chan Event, 64)
+	a.activeRuns.Add(1)
 	go func() {
+		defer a.activeRuns.Done()
 		defer close(events)
-		a.run(ctx, input, nil, events, false)
+		runCtx, cancel := a.bindRunContext(ctx)
+		defer cancel()
+		a.run(runCtx, input, nil, events, false)
 	}()
 	return events
 }
@@ -502,14 +524,18 @@ func (a *App) Run(ctx context.Context, input string) <-chan Event {
 //	}
 func (a *App) RunWithHistory(ctx context.Context, history []message.Message, input string) <-chan Event {
 	events := make(chan Event, 64)
+	a.activeRuns.Add(1)
 	go func() {
+		defer a.activeRuns.Done()
 		defer close(events)
+		runCtx, cancel := a.bindRunContext(ctx)
+		defer cancel()
 		// 构建一个虚拟 session 来传递历史消息（不落盘：持久化由调用方负责）。
 		sess := &session.Session{
 			ID:       "ephemeral",
 			Messages: history,
 		}
-		a.run(ctx, input, sess, events, false)
+		a.run(runCtx, input, sess, events, false)
 	}()
 	return events
 }
@@ -523,8 +549,12 @@ func (a *App) RunWithHistory(ctx context.Context, history []message.Message, inp
 // RunSession / 另一次 RunWithSessionHistory 并发运行。
 func (a *App) RunWithSessionHistory(ctx context.Context, sessionID string, history []message.Message, input string) <-chan Event {
 	events := make(chan Event, 64)
+	a.activeRuns.Add(1)
 	go func() {
+		defer a.activeRuns.Done()
 		defer close(events)
+		runCtx, cancel := a.bindRunContext(ctx)
+		defer cancel()
 		// 运行结束条目在释放会话之后追加：客户端看到结束帧后立即发下一条
 		// 消息时，会话已经空闲。
 		var finish func()
@@ -533,27 +563,29 @@ func (a *App) RunWithSessionHistory(ctx context.Context, sessionID string, histo
 				finish()
 			}
 		}()
-		if mgr := a.config.sessionManager; mgr != nil {
+		if mgr := a.Sessions(); mgr != nil {
 			if err := mgr.Acquire(sessionID); err != nil {
-				events <- Event{Type: EventError, Error: err}
+				sendEvent(runCtx, events, Event{Type: EventError, Error: err})
 				return
 			}
 			defer mgr.Release(sessionID)
 		}
-		out, fin := a.teeSessionRun(ctx, sessionID, events)
+		out, fin := a.teeSessionRun(runCtx, sessionID, events)
 		finish = fin
 		sess := &session.Session{ID: sessionID, Messages: history}
-		a.run(ctx, input, sess, out, false)
+		a.run(runCtx, input, sess, out, false)
 		// queue 车道续跑：本轮结束后依次消费排队消息（同一会话、同一事件流），
 		// 直到队列排空或 ctx 被取消（用户中断则停止消费，消息留在队列里）。
-		if a.config.steering != nil {
-			for ctx.Err() == nil {
-				next, ok := a.config.steering.claimQueued(sessionID)
+		if steering := a.Steering(); steering != nil {
+			for runCtx.Err() == nil {
+				next, ok := steering.claimQueued(sessionID)
 				if !ok {
 					break
 				}
-				out <- Event{Type: EventQueueRun, Text: next}
-				a.run(ctx, next, sess, out, false)
+				if !sendEvent(runCtx, out, Event{Type: EventQueueRun, Text: next}) {
+					break
+				}
+				a.run(runCtx, next, sess, out, false)
 			}
 		}
 	}()
@@ -576,8 +608,12 @@ func (a *App) RunWithSessionHistory(ctx context.Context, sessionID string, histo
 //	for ev := range app.RunSession(ctx, "sess-123", "加上错误处理") { ... }
 func (a *App) RunSession(ctx context.Context, sessionID string, input string) <-chan Event {
 	events := make(chan Event, 64)
+	a.activeRuns.Add(1)
 	go func() {
+		defer a.activeRuns.Done()
 		defer close(events)
+		runCtx, cancel := a.bindRunContext(ctx)
+		defer cancel()
 		// 运行结束条目在释放会话之后追加（见 RunWithSessionHistory）。
 		var finish func()
 		defer func() {
@@ -586,69 +622,72 @@ func (a *App) RunSession(ctx context.Context, sessionID string, input string) <-
 			}
 		}()
 
-		mgr := a.config.sessionManager
+		mgr := a.Sessions()
 		if mgr == nil {
-			events <- Event{Type: EventError, Error: fmt.Errorf("未配置 SessionManager，请使用 WithSessionManager")}
+			sendEvent(runCtx, events, Event{Type: EventError, Error: fmt.Errorf("未配置 SessionManager，请使用 WithSessionManager")})
 			return
 		}
 
 		// 防止同一会话并发执行。
 		if err := mgr.Acquire(sessionID); err != nil {
-			events <- Event{Type: EventError, Error: err}
+			sendEvent(runCtx, events, Event{Type: EventError, Error: err})
 			return
 		}
 		defer mgr.Release(sessionID)
 
 		// 获取或创建会话。
-		sess, err := mgr.GetOrCreate(ctx, sessionID, nil)
+		sess, err := mgr.GetOrCreate(runCtx, sessionID, nil)
 		if err != nil {
-			events <- Event{Type: EventError, Error: fmt.Errorf("获取会话失败: %w", err)}
+			sendEvent(runCtx, events, Event{Type: EventError, Error: fmt.Errorf("获取会话失败: %w", err)})
 			return
 		}
 
 		// 空输入 = 空闲唤醒：取队头作为本轮输入（后台任务在会话空闲时
 		// 完成，通知只能等这里消费）；队列空则无事可做。
+		steering := a.Steering()
 		var queued string
 		if input == "" {
-			if a.config.steering == nil {
+			if steering == nil {
 				return
 			}
-			next, ok := a.config.steering.claimQueued(sessionID)
+			next, ok := steering.claimQueued(sessionID)
 			if !ok {
 				return
 			}
 			queued, input = next, next
 		}
 
-		out, fin := a.teeSessionRun(ctx, sessionID, events)
+		out, fin := a.teeSessionRun(runCtx, sessionID, events)
 		finish = fin
 		if queued != "" {
-			out <- Event{Type: EventQueueRun, Text: queued}
+			sendEvent(runCtx, out, Event{Type: EventQueueRun, Text: queued})
 		}
 
 		// 更新状态为运行中。
-		_ = mgr.UpdateState(ctx, sessionID, sessionStateRunning)
+		_ = mgr.UpdateState(runCtx, sessionID, sessionStateRunning)
 
 		// 运行 agent，传入历史消息。
-		a.run(ctx, input, sess, out, true)
+		a.run(runCtx, input, sess, out, true)
 
 		// queue 车道续跑：本轮结束后依次消费排队消息（同一会话、同一
 		// 事件流），直到队列排空或 ctx 被取消（用户中断则停止消费，
 		// 消息留在队列里等下次 RunSession）。每次续跑前发 EventQueueRun，
 		// 前端把排队消息渲染为普通用户气泡并开新一轮。
-		if a.config.steering != nil {
-			for ctx.Err() == nil {
-				next, ok := a.config.steering.claimQueued(sessionID)
+		if steering != nil {
+			for runCtx.Err() == nil {
+				next, ok := steering.claimQueued(sessionID)
 				if !ok {
 					break
 				}
-				out <- Event{Type: EventQueueRun, Text: next}
-				a.run(ctx, next, sess, out, true)
+				if !sendEvent(runCtx, out, Event{Type: EventQueueRun, Text: next}) {
+					break
+				}
+				a.run(runCtx, next, sess, out, true)
 			}
 		}
 
 		// 更新状态为空闲。
-		_ = mgr.UpdateState(context.WithoutCancel(ctx), sessionID, sessionStateIdle)
+		_ = mgr.UpdateState(context.WithoutCancel(runCtx), sessionID, sessionStateIdle)
 	}()
 	return events
 }
@@ -672,6 +711,8 @@ func (a *App) RunSession(ctx context.Context, sessionID string, input string) <-
 //	    app.Sessions().Delete(ctx, c.Param("id"))
 //	})
 func (a *App) Sessions() *session.Manager {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.config.sessionManager
 }
 
@@ -751,20 +792,26 @@ func (a *App) Analytics() analytics.Summary {
 	return a.analyticsTracker.GetSummary()
 }
 
-// SessionThinking 会话级思考档位覆盖（WithSessionThinking 解析；未配置/无覆盖返回空）。
+// SessionThinking 会话级思考档位覆盖（WithSessionThinking / WithSessionResolver 解析；未配置/无覆盖返回空）。
 func (a *App) SessionThinking(sessionID string) string {
-	if a.config.sessionThinkingFn == nil || sessionID == "" {
+	if sessionID == "" {
 		return ""
 	}
-	return strings.TrimSpace(a.config.sessionThinkingFn(sessionID))
+	a.mu.RLock()
+	cfg := a.config
+	a.mu.RUnlock()
+	return strings.TrimSpace(cfg.resolveSessionThinking(sessionID))
 }
 
-// SessionModel 会话级模型覆盖（WithSessionModel 解析；未配置/无覆盖返回空）。
+// SessionModel 会话级模型覆盖（WithSessionModel / WithSessionResolver 解析；未配置/无覆盖返回空）。
 func (a *App) SessionModel(sessionID string) string {
-	if a.config.sessionModelFn == nil || sessionID == "" {
+	if sessionID == "" {
 		return ""
 	}
-	return strings.TrimSpace(a.config.sessionModelFn(sessionID))
+	a.mu.RLock()
+	cfg := a.config
+	a.mu.RUnlock()
+	return strings.TrimSpace(cfg.resolveSessionModel(sessionID))
 }
 
 // ModelID 返回当前使用的模型 ID。
@@ -824,6 +871,9 @@ func (a *App) SetTools(tools ...NamedTool) {
 // 输入拦截（领域禁令、审计、沙箱校验），保留原工具的描述与 Schema。
 // 线程安全，可在运行时调用（下次 Run 时生效）。
 func (a *App) ReplaceTool(name string, def ToolDef) {
+	if err := validateExecute(def); err != nil {
+		panic(fmt.Sprintf("goagent: tool %q: %v", name, err))
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if _, exists := a.tools[name]; exists {
@@ -930,7 +980,136 @@ type ExecuteResult struct {
 
 // RunHTTP starts an HTTP server with SSE streaming. Blocks until the server stops.
 func (a *App) RunHTTP(addr string) error {
-	return runHTTP(a, addr)
+	return a.RunHTTPContext(context.Background(), addr)
+}
+
+// RunHTTPContext 启动 HTTP 服务器，并在 ctx 取消或 App.Close 时优雅关闭（排空在途连接）。
+// 可选传入 HTTPConfig 覆盖安全策略、扩展路由或 AG-UI 选项。
+func (a *App) RunHTTPContext(ctx context.Context, addr string, cfg ...HTTPConfig) error {
+	var hc HTTPConfig
+	if len(cfg) > 0 {
+		hc = cfg[0]
+	}
+	return runHTTPContext(ctx, a, addr, hc)
+}
+
+// HTTPHandler 返回完整的 GoAgent HTTP 处理器（已挂载全部内置路由、宿主扩展路由与安全层），
+// 供宿主挂载到自定义 http.Server（TLS、优雅停机、反向代理或 Gin/Chi 等框架）。
+// 可选传入 HTTPConfig 配置鉴权、CORS、扩展路由或 AG-UI 选项。
+func (a *App) HTTPHandler(cfg ...HTTPConfig) http.Handler {
+	var hc HTTPConfig
+	if len(cfg) > 0 {
+		hc = cfg[0]
+	}
+	return buildHTTPHandler(a, hc, false)
+}
+
+// Close 优雅关闭 App 并释放全部常驻资源（幂等）：
+//  1. 取消所有进行中的 agent 运行与子代理；
+//  2. 解除所有等待中的权限审批、用户提问、前端工具与 AG-UI 停车；
+//  3. 终止后台任务、关闭会话事件日志、插话通道、会话运行时与 MCP 连接；
+//  4. 等待在途运行结束，直到全部退出或 ctx 超时。
+func (a *App) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.closeOnce.Do(func() {
+		a.closed.Store(true)
+		if a.baseCancel != nil {
+			a.baseCancel()
+		}
+
+		a.mu.RLock()
+		approver := a.config.approver
+		ask := a.askUserHandler
+		ih := a.interruptHandler
+		steering := a.config.steering
+		bgMgr := a.bgTaskMgr
+		a.mu.RUnlock()
+
+		if ih != nil {
+			_ = ih.Interrupt("", "应用已关闭")
+		}
+		a.aguiParks.closeAll(a)
+		a.frontend.closeAll()
+		if ph, ok := approver.(*PermissionHandler); ok && ph != nil {
+			ph.Close()
+		}
+		if ask != nil {
+			ask.Close()
+		}
+		if bgMgr != nil {
+			bgMgr.KillAll()
+		}
+		a.closeAllRuntimes()
+		if hub := a.eventHub(); hub != nil {
+			hub.closeAll()
+		}
+		if steering != nil {
+			steering.Close()
+		}
+		a.CloseMCP()
+	})
+
+	done := make(chan struct{})
+	go func() {
+		a.activeRuns.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// bindRunContext 将运行 ctx 与 App 生命周期绑定：App.Close 时自动取消运行。
+func (a *App) bindRunContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if a.baseCtx == nil {
+		return ctx, func() {}
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(a.baseCtx, cancel)
+	return runCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// sendEvent 向事件通道发送事件；当运行 ctx 已取消且消费方不再读取时直接放弃，
+// 防止生产协程因通道满而永久泄漏。
+func sendEvent(ctx context.Context, out chan<- Event, ev Event) bool {
+	select {
+	case out <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// getApprover 线程安全地读取当前审批者。
+func (a *App) getApprover() Approver {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.config.approver
+}
+
+// getAskUserHandler 线程安全地读取提问处理器。
+func (a *App) getAskUserHandler() *AskUserHandler {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.askUserHandler
+}
+
+// getInterruptHandler 线程安全地读取中断处理器。
+func (a *App) getInterruptHandler() *InterruptHandler {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.interruptHandler
 }
 
 // SetApprover 替换审批者（WithApprover 的运行时形态），对之后开始的运行生效。
@@ -971,14 +1150,6 @@ func (a *App) SetAskUserHandler(h *AskUserHandler) {
 	a.installInteractionRouting()
 }
 
-// SetPlanConfirmHandler 设置异步计划确认处理器。
-// 应在 RunHTTP 之前调用。
-func (a *App) SetPlanConfirmHandler(h *PlanConfirmHandler) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.planConfirmHandler = h
-}
-
 // SetInterruptHandler 设置中断处理器。
 // 应在 RunHTTP 之前调用。
 func (a *App) SetInterruptHandler(h *InterruptHandler) {
@@ -1003,14 +1174,32 @@ func (a *App) SetPermissionMode(mode PermissionModeOption) {
 	})
 }
 
+// StateDir 返回当前 App 生效的状态目录名（未经 WithStateDir 指定时回退 statedir.Name()）。
+func (a *App) StateDir() string {
+	a.mu.RLock()
+	name := a.config.stateDir
+	a.mu.RUnlock()
+	if name != "" {
+		return name
+	}
+	return statedir.Name()
+}
+
+func (a *App) stateDirJoin(root string, elem ...string) string {
+	return statedir.JoinNamed(a.StateDir(), root, elem...)
+}
+
 // CurrentPermissionMode 返回当前生效的权限模式：运行时覆写优先，否则回退
 // 构造配置；两者都未设置时为 PermissionDefault。
 func (a *App) CurrentPermissionMode() PermissionModeOption {
 	if m := a.permModeOverride.Load(); m >= 0 {
 		return PermissionModeOption(m)
 	}
-	if a.config.permissionMode != nil {
-		return PermissionModeOption(*a.config.permissionMode)
+	a.mu.RLock()
+	pm := a.config.permissionMode
+	a.mu.RUnlock()
+	if pm != nil {
+		return PermissionModeOption(*pm)
 	}
 	return PermissionDefault
 }
@@ -1087,10 +1276,10 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 	tools := a.buildToolSet()
 	// 会话级工具可见性：谓词不过滤的会话保持全量（默认）。不同会话可
 	// 携带不同装配档位——工具注册表仍是进程级一份。
-	if cfg.sessionToolFilterFn != nil && sessionID != "" && len(tools) > 0 {
+	if filter := cfg.resolveSessionToolFilter(sessionID); filter != nil && len(tools) > 0 {
 		filtered := tools[:0:0]
 		for _, e := range tools {
-			if cfg.sessionToolFilterFn(sessionID, e.Name) {
+			if filter(e.Name) {
 				filtered = append(filtered, e)
 			}
 		}
@@ -1118,6 +1307,7 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 
 	// 子系统初始化。
 	rt := a.sessionRuntime(sessionID)
+	defer rt.enterRun()()
 	rt.agents.configure(cfg.maxSubagents, cfg.subagentStream, cfg.steering)
 
 	// 1. Compaction Manager（对齐 Claude Code 流程）。按会话常驻：自动摘要的
@@ -1149,8 +1339,8 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 	// 3. Memory Manager。项目上下文 = 全局文件 + 会话级追加（不同会话
 	// 可携带不同领域规范，单进程多档位并存）。
 	projectCtx := cfg.projectContextFiles
-	if cfg.sessionProjectCtxFn != nil && sessionID != "" {
-		projectCtx = append(append([]string{}, projectCtx...), cfg.sessionProjectCtxFn(sessionID)...)
+	if extraCtx := cfg.resolveSessionProjectContext(sessionID); len(extraCtx) > 0 {
+		projectCtx = append(append([]string{}, projectCtx...), extraCtx...)
 	}
 	memMgr := memory.NewManager(memory.Config{
 		MemoryDir:      cfg.memoryDir,
@@ -1171,21 +1361,22 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 		TotalBudget: cfg.tokenBudget,
 	})
 
-	// 6. SessionMemory（会话内定期记忆提取）。
+	// 6. SessionMemory（会话内定期记忆提取，按会话常驻并隔离文件）。
 	var sessMem *sessionmem.SessionMemory
 	if cfg.sessionMemoryCfg != nil && prov != nil {
-		sessMem = sessionmem.New(prov, *cfg.sessionMemoryCfg)
+		smCfg := *cfg.sessionMemoryCfg
+		if smCfg.MemoryDir == "" {
+			smCfg.MemoryDir = a.stateDirJoin("", ".session-memory")
+		}
+		sessMem = rt.sessionMemory(prov, smCfg)
 	}
 
 	// 提取 SessionID 已上移到 run 入口（会话级 resolver 依赖）。
 
-	// 会话工作目录由 WithSessionWorkDir 的解析函数按会话提供——单进程多会话
+	// 会话工作目录由 WithSessionWorkDir / WithSessionResolver 解析提供——单进程多会话
 	// 各自扎根不同目录（Bash 的 cmd.Dir、相对路径解析均以此为基准），
 	// 未配置时为空 = 沿用进程 cwd（旧行为）。
-	workDir := ""
-	if cfg.sessionWorkDirFn != nil && sessionID != "" {
-		workDir = cfg.sessionWorkDirFn(sessionID)
-	}
+	workDir := cfg.resolveSessionWorkDir(sessionID)
 
 	// 沙箱：WithSandbox 配置时每次 run 创建独立会话（Enter 失败发错误事件
 	// 干净返回，防 BaseDir 配错崩宿主）。沙箱根非空时覆盖会话工作目录——
@@ -1193,7 +1384,7 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 	if cfg.sandbox != nil {
 		sbSess, err := cfg.sandbox.Enter(ctx, sessionID, cfg.sandboxPolicy)
 		if err != nil {
-			out <- Event{Type: EventError, Error: fmt.Errorf("goagent: 沙箱初始化失败: %w", err)}
+			sendEvent(ctx, out, Event{Type: EventError, Error: fmt.Errorf("goagent: 沙箱初始化失败: %w", err)})
 			return
 		}
 		defer func() {
@@ -1224,7 +1415,7 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 		var err error
 		input, err = a.injectRetrieval(ctx, cfg.retrieval, input, out)
 		if err != nil {
-			out <- Event{Type: EventError, Error: err}
+			sendEvent(ctx, out, Event{Type: EventError, Error: err})
 			return
 		}
 	}
@@ -1328,6 +1519,7 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 	}
 
 	agentLoop := loop.New(loopCfg)
+	dropped := false
 	for ev := range agentLoop.Run(ctx, input) {
 		pubEv := toPublicEvent(ev)
 		// EventDone 时附带完整对话记录（含摘要记录），供业务层持久化。
@@ -1337,7 +1529,18 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 		if pubEv.Type == EventTurnComplete && cfg.transcriptSink != nil {
 			cfg.transcriptSink(sessionID, agentLoop.FinalMessages())
 		}
-		out <- pubEv
+		if dropped {
+			continue
+		}
+		// 即使 ctx 已取消，也优先尝试把终态事件（如 EventInterrupted）送出；
+		// 仅在下游确实阻塞且已取消时切为丢弃并继续排空循环直至其自然收尾。
+		select {
+		case out <- pubEv:
+		default:
+			if !sendEvent(ctx, out, pubEv) {
+				dropped = true
+			}
+		}
 	}
 	finalMsgs := agentLoop.FinalMessages()
 	if cfg.transcriptSink != nil && len(finalMsgs) > 0 {
@@ -1374,12 +1577,10 @@ func (a *App) buildSystemPrompt(cfg appConfig, memMgr *memory.Manager, workDir, 
 		builder.AddSection("reminder", resolvePrompt(promptDir, prompts.Reminder), nil)
 	}
 
-	// 角色卡（WithSessionRoleCard）：团队/多身份会话的持久身份层，紧随
+	// 角色卡（WithSessionRoleCard / WithSessionResolver）：团队/多身份会话的持久身份层，紧随
 	// 基础身份段——「你是谁、会什么、能用什么工具、向谁汇报」。
-	if cfg.sessionRoleCardFn != nil && sessionID != "" {
-		if card := cfg.sessionRoleCardFn(sessionID); card != "" {
-			builder.AddSection("role_card", card, nil)
-		}
+	if card := cfg.resolveSessionRoleCard(sessionID); card != "" {
+		builder.AddSection("role_card", card, nil)
 	}
 
 	// 环境信息（平台/Shell/工作目录）：无条件注入——工作目录是模型的
@@ -1420,12 +1621,7 @@ func (a *App) buildSystemPrompt(cfg appConfig, memMgr *memory.Manager, workDir, 
 // effectivePromptDir 会话级提示词目录：解析非空时覆盖全局 promptDir（不同
 // 会话可并行携带不同提示词档位；空结果保持全局值）。
 func effectivePromptDir(cfg appConfig, sessionID string) string {
-	if cfg.sessionPromptDirFn != nil && sessionID != "" {
-		if d := cfg.sessionPromptDirFn(sessionID); d != "" {
-			return d
-		}
-	}
-	return cfg.promptDir
+	return cfg.resolveSessionPromptDir(sessionID)
 }
 
 // resolvePrompt 按 promptDir > 嵌入默认值 的优先级解析 prompt。
@@ -1441,17 +1637,19 @@ func resolvePrompt(promptDir, embedName string) string {
 // GetSystemPrompt 返回当前的完整 system prompt（供用户查看/调试）。
 // 注意：不含 run 级动态信息（会话工作目录）——实际 run 时会按会话注入。
 func (a *App) GetSystemPrompt() string {
-	return a.buildSystemPrompt(a.config, nil, "", "")
+	a.mu.RLock()
+	cfg := a.config
+	a.mu.RUnlock()
+	return a.buildSystemPrompt(cfg, nil, "", "")
 }
 
 // SessionSystemPrompt 按会话解析的 system prompt（会话提示词目录 + 会话
 // 工作目录；供宿主预览某会话生效的提示词）。不含沙箱根与 memory 段。
 func (a *App) SessionSystemPrompt(sessionID string) string {
+	a.mu.RLock()
 	cfg := a.config
-	workDir := ""
-	if cfg.sessionWorkDirFn != nil && sessionID != "" {
-		workDir = cfg.sessionWorkDirFn(sessionID)
-	}
+	a.mu.RUnlock()
+	workDir := cfg.resolveSessionWorkDir(sessionID)
 	return a.buildSystemPrompt(cfg, nil, workDir, sessionID)
 }
 
@@ -1460,22 +1658,7 @@ func (a *App) buildToolSet() []loop.ToolEntry {
 	entries := make([]loop.ToolEntry, 0, len(a.toolOrder))
 	for _, name := range a.toolOrder {
 		rt := a.tools[name]
-
-		entry := loop.ToolEntry{
-			Name:               name,
-			Description:        rt.def.Description,
-			InputSchema:        rt.inputSchema,
-			Permission:         permission.Level(rt.def.Permission),
-			Concurrent:         rt.def.Concurrent,
-			Class:              rt.def.Effect,
-			MaxResultSizeChars: rt.def.MaxResultSizeChars,
-			InterruptBehavior:  rt.def.InterruptMode,
-			ExecuteFn: func(ctx context.Context, input json.RawMessage) (string, error) {
-				return rt.def.call(ctx, input)
-			},
-		}
-
-		entries = append(entries, entry)
+		entries = append(entries, toLoopEntry(name, rt.def, rt.inputSchema))
 	}
 	return entries
 }

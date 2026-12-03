@@ -67,6 +67,8 @@ func (s *WorktreeSandbox) Enter(ctx context.Context, sessionID string, policy Po
 		for i := range policy.FS {
 			if policy.FS[i].Path == "" {
 				policy.FS[i].Path = wt.Path
+			} else if !filepath.IsAbs(policy.FS[i].Path) {
+				policy.FS[i].Path = filepath.Join(wt.Path, policy.FS[i].Path)
 			}
 		}
 	}

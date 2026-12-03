@@ -3,15 +3,24 @@ package goagent
 import (
 	"context"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/Dream355873200/GoAgent/compaction"
 	"github.com/Dream355873200/GoAgent/permission"
+	"github.com/Dream355873200/GoAgent/provider"
+	"github.com/Dream355873200/GoAgent/sessionmem"
+)
+
+const (
+	defaultRuntimeIdleTTL = 30 * time.Minute
+	runtimeSweepInterval  = 5 * time.Minute
 )
 
 // sessionRuntime 是一个会话跨运行常驻的状态：工具的键值存储、压缩管理器
 // （自动摘要的熔断状态）、"始终允许"授权与会话级的运行时权限模式。真实
-// 会话的运行时登记在 App 上，直到 CloseSession；没有会话身份的运行（Run、
-// RunWithHistory）每次使用一个新的运行时，彼此隔离。
+// 会话的运行时登记在 App 上，闲置超过 IdleTTL 或 CloseSession 时释放；
+// 没有会话身份的运行（Run、RunWithHistory）每次使用一个新的运行时，彼此隔离。
 type sessionRuntime struct {
 	id string
 
@@ -27,12 +36,48 @@ type sessionRuntime struct {
 	compactorOnce sync.Once
 	compactor     *compaction.Manager
 
+	sessMemOnce sync.Once
+	sessMem     *sessionmem.SessionMemory
+
+	// activeRuns 与 lastActive 追踪会话活跃度，供闲置驱逐避免无界增长。
+	activeRuns atomic.Int32
+	lastActive atomic.Int64 // UnixNano
+
 	mu   sync.Mutex
 	mode *PermissionModeOption // SetSessionPermissionMode 设置的模式
 }
 
 func newSessionRuntime(id string) *sessionRuntime {
-	return &sessionRuntime{id: id, grants: permission.NewGrants(), agents: newSubagentRegistry(id)}
+	rt := &sessionRuntime{id: id, grants: permission.NewGrants(), agents: newSubagentRegistry(id)}
+	rt.touch()
+	return rt
+}
+
+func (rt *sessionRuntime) touch() {
+	rt.lastActive.Store(time.Now().UnixNano())
+}
+
+func (rt *sessionRuntime) enterRun() func() {
+	rt.activeRuns.Add(1)
+	rt.touch()
+	return func() {
+		rt.touch()
+		rt.activeRuns.Add(-1)
+	}
+}
+
+func (rt *sessionRuntime) idleSince(now time.Time) time.Duration {
+	if rt.activeRuns.Load() > 0 {
+		return 0
+	}
+	if rt.agents != nil {
+		for _, info := range rt.agents.list() {
+			if info.Status == AgentRunning {
+				return 0
+			}
+		}
+	}
+	return now.Sub(time.Unix(0, rt.lastActive.Load()))
 }
 
 func ephemeralSession(id string) bool {
@@ -40,16 +85,58 @@ func ephemeralSession(id string) bool {
 }
 
 // sessionRuntime 返回会话的运行时；sessionID 为空或为 "ephemeral" 时返回一个
-// 不登记的新运行时。
+// 不登记的新运行时。顺带按 TTL 惰性清扫长期闲置的旧运行时。
 func (a *App) sessionRuntime(sessionID string) *sessionRuntime {
 	if ephemeralSession(sessionID) {
 		return newSessionRuntime(sessionID)
 	}
+	a.maybeSweepRuntimes(sessionID)
 	if rt := a.existingRuntime(sessionID); rt != nil {
+		rt.touch()
 		return rt
 	}
 	v, _ := a.runtimes.LoadOrStore(sessionID, newSessionRuntime(sessionID))
-	return v.(*sessionRuntime)
+	rt := v.(*sessionRuntime)
+	rt.touch()
+	return rt
+}
+
+func (a *App) maybeSweepRuntimes(keepID string) {
+	now := time.Now()
+	last := a.lastRuntimeSweep.Load()
+	if last != 0 && now.Sub(time.Unix(0, last)) < runtimeSweepInterval {
+		return
+	}
+	if !a.lastRuntimeSweep.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	ttl := defaultRuntimeIdleTTL
+	a.mu.RLock()
+	if a.config.sessionStream != nil && a.config.sessionStream.IdleTTL > 0 {
+		ttl = a.config.sessionStream.IdleTTL
+	}
+	a.mu.RUnlock()
+	a.runtimes.Range(func(k, v any) bool {
+		id, _ := k.(string)
+		if id == keepID {
+			return true
+		}
+		rt, _ := v.(*sessionRuntime)
+		if rt == nil {
+			return true
+		}
+		if rt.idleSince(now) >= ttl {
+			// 有活跃事件流游标或停车运行中的会话不驱逐。
+			if hub := a.eventHub(); hub != nil && hub.existing(id) != nil {
+				return true
+			}
+			if a.aguiParks.has(id) {
+				return true
+			}
+			a.runtimes.Delete(id)
+		}
+		return true
+	})
 }
 
 func (a *App) existingRuntime(sessionID string) *sessionRuntime {
@@ -60,8 +147,8 @@ func (a *App) existingRuntime(sessionID string) *sessionRuntime {
 }
 
 // CloseSession 释放会话在内存中的常驻状态：工具键值存储、压缩管理器、
-// "始终允许"授权、会话级权限模式、子代理表（运行中的子代理被中断）与会话
-// 事件日志（正在读取的游标随之结束）。
+// "始终允许"授权、会话级权限模式、子代理表（运行中的子代理被中断）、
+// 插话/排队车道、AG-UI 停车状态与会话事件日志（正在读取的游标随之结束）。
 // 宿主删除会话时应同时调用；会话之后再次运行会从空状态开始（对话历史由会话
 // 存储保存，不受影响）。
 func (a *App) CloseSession(sessionID string) {
@@ -69,10 +156,24 @@ func (a *App) CloseSession(sessionID string) {
 		rt.agents.cancelAll("会话已关闭")
 	}
 	a.runtimes.Delete(sessionID)
+	a.aguiParks.cancel(a, sessionID)
 	if hub := a.eventHub(); hub != nil {
 		hub.close(sessionID)
 	}
+	if st := a.Steering(); st != nil {
+		st.Delete(sessionID)
+	}
 	a.frontend.forget(sessionID) // 未被取走的前端工具结果随会话丢弃
+}
+
+func (a *App) closeAllRuntimes() {
+	a.runtimes.Range(func(k, v any) bool {
+		if rt, ok := v.(*sessionRuntime); ok && rt != nil {
+			rt.agents.cancelAll("应用已关闭")
+		}
+		a.runtimes.Delete(k)
+		return true
+	})
 }
 
 // SessionGrants 返回会话的"始终允许"授权集合（会话还没有运行过时为 nil）。
@@ -89,6 +190,19 @@ func (a *App) SessionGrants(sessionID string) *permission.Grants {
 func (rt *sessionRuntime) compactionManager(cfg compaction.Config) *compaction.Manager {
 	rt.compactorOnce.Do(func() { rt.compactor = compaction.NewManager(cfg) })
 	return rt.compactor
+}
+
+// sessionMemory 返回会话常驻的 SessionMemory（跨多轮保留提取阈值状态，且按
+// sessionID 隔离文件，防止并发会话互相覆写）。
+func (rt *sessionRuntime) sessionMemory(prov provider.Provider, cfg sessionmem.Config) *sessionmem.SessionMemory {
+	if prov == nil {
+		return nil
+	}
+	if cfg.SessionID == "" && !ephemeralSession(rt.id) {
+		cfg.SessionID = rt.id
+	}
+	rt.sessMemOnce.Do(func() { rt.sessMem = sessionmem.New(prov, cfg) })
+	return rt.sessMem
 }
 
 func (rt *sessionRuntime) permissionMode() (PermissionModeOption, bool) {
@@ -153,18 +267,18 @@ func (a *App) eachLiveGate(fn func(*permission.Gate, *liveGate)) {
 }
 
 // sessionModeFor 返回会话级的权限模式：SetSessionPermissionMode 的设置优先，
-// 其次是 WithSessionPermissionMode 的解析结果；都没有时 ok 为 false。
+// 其次是 WithSessionPermissionMode / WithSessionResolver 的解析结果；都没有时 ok 为 false。
 func (a *App) sessionModeFor(rt *sessionRuntime) (PermissionModeOption, bool) {
 	if m, ok := rt.permissionMode(); ok {
 		return m, true
 	}
-	a.mu.RLock()
-	fn := a.config.sessionPermModeFn
-	a.mu.RUnlock()
-	if fn != nil && !ephemeralSession(rt.id) {
-		return fn(rt.id)
+	if ephemeralSession(rt.id) {
+		return 0, false
 	}
-	return 0, false
+	a.mu.RLock()
+	cfg := a.config
+	a.mu.RUnlock()
+	return cfg.resolveSessionPermMode(rt.id)
 }
 
 // SetSessionPermissionMode 运行时切换某个会话的权限模式：立即作用于该会话

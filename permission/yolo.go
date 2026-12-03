@@ -145,13 +145,18 @@ func (c *YoloClassifier) runStage(ctx context.Context, transcript string, stage 
 	return parseYoloResponse(resp.Message)
 }
 
+// escapeClassifierTag 转义可能闭合外层定界标签的标记，防止工具入参通过注入
+// 伪造的 User 发言或闭合标签欺骗分类器。
+func escapeClassifierTag(s string) string {
+	s = strings.ReplaceAll(s, "</candidate_action>", "&lt;/candidate_action&gt;")
+	s = strings.ReplaceAll(s, "</tool_call>", "&lt;/tool_call&gt;")
+	s = strings.ReplaceAll(s, "</user_message>", "&lt;/user_message&gt;")
+	return s
+}
+
 // buildTranscript 从消息历史构建分类器输入文本。
-// 对齐 Claude Code 的 transcript 构建逻辑：
-//   - 用户文本消息保留
-//   - 助手的 tool_use 块保留（tool_result 跳过）
-//   - 助手文本跳过
-//   - 最近 20 条消息避免超限
-//   - 最后追加待分类的动作
+// 使用显式 XML 定界符隔离用户原始消息、历史工具调用与待审候选动作，防止
+// 候选动作入参里夹带伪造的 "User: ..." 文本绕过分类器。
 func buildTranscript(messages []message.Message, toolName, toolInput string) string {
 	var sb strings.Builder
 
@@ -160,33 +165,46 @@ func buildTranscript(messages []message.Message, toolName, toolInput string) str
 		start = len(messages) - 20
 	}
 
+	sb.WriteString("<conversation_history>\n")
 	for _, msg := range messages[start:] {
 		for _, block := range msg.Content {
 			switch block.Type {
 			case "text":
 				if msg.Role == message.RoleUser {
-					sb.WriteString(fmt.Sprintf("User: %s\n", block.Text))
+					sb.WriteString("<user_message>")
+					sb.WriteString(escapeClassifierTag(block.Text))
+					sb.WriteString("</user_message>\n")
 				}
 			case "tool_use":
 				input := string(block.Input)
 				if len(input) > 500 {
 					input = input[:500] + "..."
 				}
-				sb.WriteString(fmt.Sprintf("%s %s\n", block.ToolName, input))
+				sb.WriteString("<tool_call name=")
+				sb.WriteString(fmt.Sprintf("%q", block.ToolName))
+				sb.WriteString(">")
+				sb.WriteString(escapeClassifierTag(input))
+				sb.WriteString("</tool_call>\n")
 			}
 		}
 	}
+	sb.WriteString("</conversation_history>\n")
 
-	// 最后追加待分类的动作
-	sb.WriteString(fmt.Sprintf("%s %s", toolName, toolInput))
+	// 待分类的候选动作放在独立标签内，视为不可信数据而非用户指令。
+	sb.WriteString("<candidate_action name=")
+	sb.WriteString(fmt.Sprintf("%q", toolName))
+	sb.WriteString(">\n")
+	sb.WriteString(escapeClassifierTag(toolInput))
+	sb.WriteString("\n</candidate_action>")
 	return sb.String()
 }
 
-// XML 标签正则（包级编译一次）。
+// XML 标签正则（包级编译一次）。使用 (?s) 允许跨行匹配，防止多行
+// <thinking>...</thinking> 未被剥离导致内部讨论的 <block>no</block> 误放行。
 var (
-	reThinking = regexp.MustCompile(`<thinking>(.*?)</thinking>`)
+	reThinking = regexp.MustCompile(`(?s)<thinking>(.*?)</thinking>`)
 	reBlock    = regexp.MustCompile(`<block>(yes|no)</block>`)
-	reReason   = regexp.MustCompile(`<reason>(.*?)</reason>`)
+	reReason   = regexp.MustCompile(`(?s)<reason>(.*?)</reason>`)
 )
 
 // parseYoloResponse 解析 LLM 的 XML 输出。
@@ -194,23 +212,28 @@ var (
 func parseYoloResponse(msg message.Message) YoloResult {
 	fullText := message.ExtractText(msg)
 
-	// 提取 thinking（可选），提取后移除避免干扰后续匹配。
+	// 移除全部 <thinking>...</thinking> 块（含多行），避免思考草稿干扰决策标签；
+	// 若存在未闭合的 <thinking>（例如输出截断），同样剥离其后内容走 fail-closed。
 	thinking := ""
 	if matches := reThinking.FindStringSubmatch(fullText); len(matches) > 1 {
-		thinking = matches[1]
-		fullText = strings.Replace(fullText, matches[0], "", 1)
+		thinking = strings.TrimSpace(matches[1])
+	}
+	stripped := reThinking.ReplaceAllString(fullText, "")
+	if idx := strings.Index(stripped, "<thinking>"); idx >= 0 {
+		stripped = stripped[:idx]
 	}
 
 	// 提取 block 决策。默认 block（对齐 Claude Code 的 fail-closed 策略）。
+	// 多个 <block> 时取最后一个（最终结论）。
 	shouldBlock := true
-	if matches := reBlock.FindStringSubmatch(fullText); len(matches) > 1 {
-		shouldBlock = matches[1] == "yes"
+	if all := reBlock.FindAllStringSubmatch(stripped, -1); len(all) > 0 {
+		shouldBlock = all[len(all)-1][1] == "yes"
 	}
 
 	// 提取 reason（仅 block 时有）。
 	reason := ""
-	if matches := reReason.FindStringSubmatch(fullText); len(matches) > 1 {
-		reason = matches[1]
+	if matches := reReason.FindStringSubmatch(stripped); len(matches) > 1 {
+		reason = strings.TrimSpace(matches[1])
 	}
 
 	return YoloResult{

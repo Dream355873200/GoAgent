@@ -89,8 +89,8 @@ func (h *SteeringHub) Steer(sessionID, text string) error {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	l := h.lane(sessionID)
-	if l.active == 0 {
+	l := h.lanes[sessionID]
+	if l == nil || l.active == 0 {
 		return ErrNotSteerable
 	}
 	l.guides = append(l.guides, text)
@@ -141,7 +141,10 @@ func (h *SteeringHub) RemoveQueued(sessionID, itemID string) (string, bool) {
 	for i, it := range l.queue {
 		if it.id == itemID {
 			text := it.text
-			l.queue = append(l.queue[:i], l.queue[i+1:]...)
+			copy(l.queue[i:], l.queue[i+1:])
+			l.queue[len(l.queue)-1] = nil
+			l.queue = l.queue[:len(l.queue)-1]
+			h.pruneLaneLocked(sessionID, l)
 			return text, true
 		}
 	}
@@ -162,7 +165,31 @@ func (h *SteeringHub) DrainQueued(sessionID string) []string {
 		msgs = append(msgs, it.text)
 	}
 	l.queue = nil
+	h.pruneLaneLocked(sessionID, l)
 	return msgs
+}
+
+// Delete 清除指定会话的插话与排队状态（会话关闭时由 App.CloseSession 调用）。
+func (h *SteeringHub) Delete(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.lanes, sessionID)
+}
+
+// Close 清空全部会话的插话与排队状态（App.Close 调用）。
+func (h *SteeringHub) Close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	clear(h.lanes)
+}
+
+func (h *SteeringHub) pruneLaneLocked(sessionID string, l *steerLane) {
+	if l != nil && l.active == 0 && len(l.guides) == 0 && len(l.queue) == 0 {
+		delete(h.lanes, sessionID)
+	}
 }
 
 // PendingQueued 返回该会话 queue 车道的积压数。
@@ -204,7 +231,10 @@ func (h *SteeringHub) beginRun(sessionID string) {
 func (h *SteeringHub) endRun(sessionID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	l := h.lane(sessionID)
+	l := h.lanes[sessionID]
+	if l == nil {
+		return
+	}
 	if l.active > 0 {
 		l.active--
 	}
@@ -218,6 +248,7 @@ func (h *SteeringHub) endRun(sessionID string) {
 		}
 		l.guides = nil
 	}
+	h.pruneLaneLocked(sessionID, l)
 }
 
 // drainGuides 取走该会话 guide 车道的全部待注入消息（loop 在工具批
@@ -243,7 +274,12 @@ func (h *SteeringHub) claimQueued(sessionID string) (string, bool) {
 		return "", false
 	}
 	next := l.queue[0].text
+	l.queue[0] = nil
 	l.queue = l.queue[1:]
+	if len(l.queue) == 0 {
+		l.queue = nil
+	}
+	h.pruneLaneLocked(sessionID, l)
 	return next, true
 }
 

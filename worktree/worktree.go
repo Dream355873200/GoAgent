@@ -175,10 +175,15 @@ func (m *Manager) Exit(action string, discardChanges bool) error {
 		if !discardChanges && hasUncommittedChanges(wt.Path) {
 			return fmt.Errorf("worktree 有未提交的更改，使用 discardChanges=true 强制删除")
 		}
-
+		// 删除目录前先切回原目录（Windows 下进程占用目录也会导致删除失败）。
+		if wt.OriginalDir != "" {
+			_ = os.Chdir(wt.OriginalDir)
+		}
 		if err := m.removeLocked(wt); err != nil {
 			return err
 		}
+	} else if wt.OriginalDir != "" {
+		_ = os.Chdir(wt.OriginalDir)
 	}
 
 	m.current = nil

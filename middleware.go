@@ -2,7 +2,6 @@ package goagent
 
 import (
 	"encoding/json"
-	"strings"
 )
 
 // Middleware intercepts tool calls before and after execution.
@@ -99,7 +98,13 @@ func WithTools(toolNames ...string) MiddlewareOption {
 		f.tools[name] = true
 	}
 	return MiddlewareOptionFunc(func(cfg *middlewareConfig) {
-		cfg.filter = f
+		if cfg.filter == nil {
+			cfg.filter = f
+			return
+		}
+		for name := range f.tools {
+			cfg.filter.tools[name] = true
+		}
 	})
 }
 
@@ -181,53 +186,4 @@ func (mwf *MiddlewareWithFilter) matches(toolName string) bool {
 		return true
 	}
 	return mwf.Filter.matches(toolName)
-}
-
-// matches returns true if any middleware in the list matches the given tool.
-func MiddlewareList(mwls []MiddlewareWithFilter, toolName string) bool {
-	for _, mwl := range mwls {
-		if mwl.matches(toolName) {
-			return true
-		}
-	}
-	return false
-}
-
-// ToolGroupFilter returns a filter that matches any tool in the group.
-func ToolGroupFilter(toolNames ...string) *toolFilter {
-	f := &toolFilter{
-		tools: make(map[string]bool, len(toolNames)),
-	}
-	for _, name := range toolNames {
-		f.tools[name] = true
-	}
-	return f
-}
-
-// StringSet is a simple string set for tool name matching.
-type StringSet map[string]bool
-
-// NewStringSet creates a new string set from a list of strings.
-func NewStringSet(toolNames ...string) StringSet {
-	s := make(StringSet)
-	for _, name := range toolNames {
-		s[name] = true
-	}
-	return s
-}
-
-// Contains returns true if the set contains the given tool name.
-func (s StringSet) Contains(toolName string) bool {
-	return s[toolName]
-}
-
-// ContainsPrefix returns true if any pattern in the set matches the tool name prefix.
-// Pattern format: "Bash*" matches "Bash", "BashCommand", etc.
-func (s StringSet) ContainsPrefix(toolName string) bool {
-	for pattern := range s {
-		if strings.HasPrefix(toolName, strings.TrimSuffix(pattern, "*")) {
-			return true
-		}
-	}
-	return false
 }

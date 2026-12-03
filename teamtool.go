@@ -11,13 +11,10 @@
 package goagent
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 
 	"github.com/Dream355873200/GoAgent/internal/loop"
-	"github.com/Dream355873200/GoAgent/permission"
 	"github.com/Dream355873200/GoAgent/teams"
 )
 
@@ -92,25 +89,15 @@ func (a *App) buildTeamRuntimes(spec DynamicTeamSpec) ([]teams.MemberRuntime, er
 			MaxTurns: m.MaxTurns,
 			Provider: prov,
 		}
-		for _, tn := range m.Tools {
-			a.mu.RLock()
-			t, ok := a.tools[tn]
-			a.mu.RUnlock()
-			if !ok {
-				return nil, fmt.Errorf("成员 %s 的工具 %q 不存在（只能从可用工具里选）", m.Name, tn)
+			for _, tn := range m.Tools {
+				a.mu.RLock()
+				t, ok := a.tools[tn]
+				a.mu.RUnlock()
+				if !ok {
+					return nil, fmt.Errorf("成员 %s 的工具 %q 不存在（只能从可用工具里选）", m.Name, tn)
+				}
+				rt.Tools = append(rt.Tools, toLoopEntry(tn, t.def, t.inputSchema))
 			}
-			def := t.def
-			rt.Tools = append(rt.Tools, loop.ToolEntry{
-				Name:        tn,
-				Description: def.Description,
-				InputSchema: t.inputSchema,
-				Permission:  permission.Level(def.Permission),
-				Concurrent:  def.Concurrent,
-				ExecuteFn: func(ctx context.Context, input json.RawMessage) (string, error) {
-					return def.call(ctx, input)
-				},
-			})
-		}
 		runtimes = append(runtimes, rt)
 	}
 	return runtimes, nil

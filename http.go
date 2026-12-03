@@ -16,7 +16,6 @@ import (
 	"github.com/Dream355873200/GoAgent/provider/openai"
 	"github.com/Dream355873200/GoAgent/protocol"
 	"github.com/Dream355873200/GoAgent/session"
-	"github.com/Dream355873200/GoAgent/statedir"
 	"github.com/Dream355873200/GoAgent/task"
 )
 
@@ -135,87 +134,147 @@ func (f *frameWriter) write(env protocol.Envelope) {
 // 长工具）时连接仍有字节流动，客户端/代理的读空闲超时不会误断流。
 const sseHeartbeatInterval = 15 * time.Second
 
-// runHTTP 启动带 SSE 流式端点的 HTTP 服务器。
-func runHTTP(app *App, addr string) error {
+// HTTPConfig 配置 HTTP 服务层（鉴权、跨源策略、扩展路由、AG-UI 与优雅停机超时）。
+// 可直接传给 App.HTTPHandler(cfg) 或 App.RunHTTPContext(ctx, addr, cfg)，
+// 无需把传输层选项耦合进 goagent.New(...)；未设置的字段回退兼容 App 上的 WithHTTP*/WithAGUI 配置。
+type HTTPConfig struct {
+	AuthToken       string
+	AllowedOrigins  []string
+	Insecure        bool
+	Routes          map[string]func(http.ResponseWriter, *http.Request)
+	AGUI            *AGUIConfig
+	ShutdownTimeout time.Duration // 优雅停机等待上限，默认 10 秒
+}
+
+func mergeHTTPConfig(appCfg appConfig, hc HTTPConfig) appConfig {
+	merged := appCfg
+	if hc.AuthToken != "" {
+		merged.httpAuthToken = hc.AuthToken
+	}
+	if len(hc.AllowedOrigins) > 0 {
+		merged.httpAllowedOrigins = hc.AllowedOrigins
+	}
+	if hc.Insecure {
+		merged.httpInsecure = true
+	}
+	if len(hc.Routes) > 0 {
+		routes := make(map[string]func(http.ResponseWriter, *http.Request), len(merged.httpRoutes)+len(hc.Routes))
+		for k, v := range merged.httpRoutes {
+			routes[k] = v
+		}
+		for k, v := range hc.Routes {
+			routes[k] = v
+		}
+		merged.httpRoutes = routes
+	}
+	if hc.AGUI != nil {
+		merged.agui = *hc.AGUI
+	}
+	return merged
+}
+
+// buildHTTPHandler 构造完整 HTTP 处理器（补齐默认组件 + 内置路由 + 扩展路由 + 安全准入层）。
+func buildHTTPHandler(app *App, hc HTTPConfig, loopbackOnly bool) http.Handler {
 	prepareHTTP(app)
+	app.mu.Lock()
+	if hc.AGUI != nil {
+		app.config.agui = *hc.AGUI
+	}
+	cfg := mergeHTTPConfig(app.config, hc)
+	app.mu.Unlock()
 
 	mux := newHTTPMux(app)
-
-	fmt.Printf("GoAgent HTTP 服务器监听 %s\n", addr)
-	fmt.Printf("  POST /chat      — SSE 流式传输\n")
-	fmt.Printf("  GET  /sessions  — 会话列表\n")
-	fmt.Printf("  GET  /sessions/{id}/messages — 会话历史消息\n")
-	fmt.Printf("  POST /execute   — 同步执行\n")
-	fmt.Printf("  POST /approve   — 权限审批响应\n")
-	fmt.Printf("  GET  /health    — 健康检查\n")
-	fmt.Printf("  GET  /tools     — 工具列表\n")
-	fmt.Printf("  GET  /tasks     — 任务列表\n")
-	fmt.Printf("  POST /tasks     — 创建任务\n")
-	fmt.Printf("  GET  /tasks/{id} — 获取任务\n")
-	fmt.Printf("  PUT  /tasks/{id} — 更新任务\n")
-	fmt.Printf("  DELETE /tasks/{id} — 删除任务\n")
-	fmt.Printf("  GET  /plan      — 计划状态\n")
-	fmt.Printf("  POST /plan      — 进入计划模式\n")
-	fmt.Printf("  DELETE /plan    — 退出计划模式\n")
-	fmt.Printf("  GET  /bgtasks   — 后台任务列表\n")
-	fmt.Printf("  GET  /bgtasks/{id} — 后台任务详情\n")
-	fmt.Printf("  POST /bgtasks/{id}/stop — 停止后台任务\n")
-	fmt.Printf("  GET  /usage     — Token 使用统计\n")
-	fmt.Printf("  GET  /audit     — 工具执行分析\n")
-	fmt.Printf("  GET  /protocol  — 协议自描述（版本/帧类型/端点表）\n")
-
-	// 宿主扩展路由（WithHTTPRoutes）：领域端点注册进同一 mux，
-	// 与内置路由共用 App/会话上下文。仅 RunHTTP 模式生效。
-	for pattern, handler := range app.config.httpRoutes {
+	for pattern, handler := range cfg.httpRoutes {
 		mux.HandleFunc(pattern, handler)
 	}
+	return newHTTPSecurity(cfg, loopbackOnly).wrap(mux)
+}
 
-	listenAddr, loopbackOnly, err := resolveListenAddr(addr, app.config)
+// runHTTPContext 启动带 SSE 流式端点的 HTTP 服务器，支持 ctx 取消与 App.Close 优雅停机。
+func runHTTPContext(ctx context.Context, app *App, addr string, hc HTTPConfig) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	app.mu.RLock()
+	cfg := mergeHTTPConfig(app.config, hc)
+	app.mu.RUnlock()
+
+	listenAddr, loopbackOnly, err := resolveListenAddr(addr, cfg)
 	if err != nil {
 		return err
 	}
-	if listenAddr != addr {
-		fmt.Printf("  （未配置 WithHTTPAuthToken：仅监听本机 %s）\n", listenAddr)
-	}
+	handler := buildHTTPHandler(app, hc, loopbackOnly)
+
+	app.logger.Info("goagent: HTTP 服务器启动", "addr", listenAddr, "loopback_only", loopbackOnly, "auth", cfg.httpAuthToken != "")
 	srv := &http.Server{
 		Addr:              listenAddr,
-		Handler:           newHTTPSecurity(app.config, loopbackOnly).wrap(mux),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	return srv.ListenAndServe()
+
+	stopCtx, stopCancel := app.bindRunContext(ctx)
+	defer stopCancel()
+
+	shutdownTimeout := hc.ShutdownTimeout
+	if shutdownTimeout <= 0 {
+		shutdownTimeout = 10 * time.Second
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		err := srv.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		}
+		errCh <- err
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-stopCtx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return <-errCh
+	}
 }
 
 // prepareHTTP 补齐 HTTP 模式依赖的默认组件（宿主已配置的不覆盖）。
 func prepareHTTP(app *App) {
+	app.mu.RLock()
+	hasApprover := app.config.approver != nil
+	hasInterrupt := app.interruptHandler != nil
+	hasAsk := app.askUserHandler != nil
+	hasSessMgr := app.config.sessionManager != nil
+	app.mu.RUnlock()
+
 	// 未配置审批者时不自动批准：需要审批的工具调用会被拒绝。可信环境用
 	// WithApprover(AutoApprover())，交互审批用 WithApprover(NewPermissionHandler())。
-	if app.config.approver == nil {
+	if !hasApprover {
 		app.logger.Warn("goagent: HTTP 模式未配置审批者，需要审批的工具调用将被拒绝；" +
 			"可信环境请用 WithApprover(goagent.AutoApprover())，交互审批请用 WithApprover(goagent.NewPermissionHandler())")
 	}
 
 	// /interrupt 依赖中断处理器：未配置时自动启用，否则中断请求无效。
-	if app.interruptHandler == nil {
+	if !hasInterrupt {
 		app.SetInterruptHandler(NewInterruptHandler())
 	}
 
 	// 内置 AskUser 工具依赖提问处理器把问题下发给客户端：未配置时自动启用。
 	// 否则工具回退到读服务器进程的 stdin，HTTP 客户端永远收不到问题，
 	// 工具一直阻塞。
-	if app.askUserHandler == nil {
+	if !hasAsk {
 		app.SetAskUserHandler(NewAskUserHandler())
 	}
 
 	// HTTP 模式下如果未配置会话管理器，自动创建基于文件系统的持久化
 	// （对齐 RunCLI 的行为；会话存储在状态目录的 sessions/ 下，默认 .yume/sessions/）。
-	// 没有它，/chat 只能走无状态的 App.Run —— 每条消息都是全新会话，
-	// 前端传的 session_id 形同虚设，模型每轮都失忆从头探索。
-	if app.config.sessionManager == nil {
-		sessDir := statedir.Join("", "sessions")
+	if !hasSessMgr {
+		sessDir := app.stateDirJoin("", "sessions")
 		store := session.NewFileStore(sessDir)
-		app.config.sessionManager = session.NewManager(store)
+		app.SetSessionManager(session.NewManager(store))
 	}
 }
 
@@ -300,14 +359,15 @@ func newHTTPMux(app *App) *http.ServeMux {
 		// 新 run。会话忙且启用插话通道时，消息改走 guide 车道——任务在最近的
 		// 工具批结束边界收到；此刻不可插话时改入排队车道。这些回执只属于
 		// 本连接，不进会话事件日志。
-		mgr := app.config.sessionManager
+		mgr := app.Sessions()
+		steering := app.Steering()
 		if resume && (mgr == nil || mgr.IsBusy(req.SessionID)) {
 			// 唤醒撞上在跑的 run：队列会在该 run 结束后自行消费，无需再起一轮。
 			writeFrame(protocol.Envelope{Type: protocol.TypeMetadata, SessionID: req.SessionID})
 			return
 		}
-		if req.SessionID != "" && mgr != nil && !resume && app.config.steering != nil && mgr.IsBusy(req.SessionID) {
-			if err := app.config.steering.Steer(req.SessionID, req.Message); err == nil {
+		if req.SessionID != "" && mgr != nil && !resume && steering != nil && mgr.IsBusy(req.SessionID) {
+			if err := steering.Steer(req.SessionID, req.Message); err == nil {
 				writeFrame(protocol.Envelope{
 					Type:      protocol.TypeSteer,
 					SessionID: req.SessionID,
@@ -321,7 +381,7 @@ func newHTTPMux(app *App) *http.ServeMux {
 				return
 			}
 			if mgr.IsBusy(req.SessionID) {
-				item := app.config.steering.Enqueue(req.SessionID, req.Message)
+				item := steering.Enqueue(req.SessionID, req.Message)
 				if mgr.IsBusy(req.SessionID) {
 					// 在跑的 run 收尾时会消费队列。
 					writeFrame(protocol.Envelope{
@@ -339,7 +399,7 @@ func newHTTPMux(app *App) *http.ServeMux {
 			// 会话已空闲：落到下面正常开新 run。
 		}
 		// 未启用插话通道时会话忙：直接拒绝，不开新 run。
-		if req.SessionID != "" && mgr != nil && !resume && app.config.steering == nil && mgr.IsBusy(req.SessionID) {
+		if req.SessionID != "" && mgr != nil && !resume && steering == nil && mgr.IsBusy(req.SessionID) {
 			writeFrame(protocol.Envelope{
 				Type:      protocol.TypeError,
 				SessionID: req.SessionID,
@@ -360,8 +420,8 @@ func newHTTPMux(app *App) *http.ServeMux {
 		// 登记随运行而不是随连接注销，断开后照样能中断。
 		runCtx, cancelRun := context.WithCancelCause(context.WithoutCancel(ctx))
 		unregister := func() {}
-		if app.interruptHandler != nil {
-			unregister = app.interruptHandler.RegisterCause(sessionID, cancelRun)
+		if ih := app.getInterruptHandler(); ih != nil {
+			unregister = ih.RegisterCause(sessionID, cancelRun)
 		}
 		runCtx = withRunID(runCtx, runID)
 
@@ -483,7 +543,7 @@ func newHTTPMux(app *App) *http.ServeMux {
 		// 查找对应的 PermissionHandler。带 session_id 时只能解决属于该会话
 		// 的请求（一个会话不能替另一个会话作答）。
 		var resolved bool
-		if handler, ok := app.config.approver.(*PermissionHandler); ok {
+		if handler, ok := app.getApprover().(*PermissionHandler); ok {
 			switch {
 			case req.Allow && len(req.Input) > 0:
 				resolved = handler.ResolveWithInput(req.SessionID, req.RequestID, req.Input)
@@ -514,7 +574,7 @@ func newHTTPMux(app *App) *http.ServeMux {
 
 		// 使用 AskUserHandler 处理响应
 		var resolved bool
-		if askUserHandler := app.askUserHandler; askUserHandler != nil {
+		if askUserHandler := app.getAskUserHandler(); askUserHandler != nil {
 			resolved = askUserHandler.Resolve(req.RequestID, req.Answer)
 		}
 
@@ -535,8 +595,8 @@ func newHTTPMux(app *App) *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		sessionID := r.URL.Query().Get("session_id")
 		var pending *AskUserRequest
-		if sessionID != "" && app.askUserHandler != nil {
-			pending = app.askUserHandler.PendingBySession(sessionID)
+		if h := app.getAskUserHandler(); sessionID != "" && h != nil {
+			pending = h.PendingBySession(sessionID)
 		}
 		if pending == nil {
 			json.NewEncoder(w).Encode(map[string]any{"pending": false})
@@ -555,7 +615,7 @@ func newHTTPMux(app *App) *http.ServeMux {
 		w.Header().Set("Content-Type", "application/json")
 		sessionID := r.URL.Query().Get("session_id")
 		items := []map[string]any{}
-		if handler, ok := app.config.approver.(*PermissionHandler); ok && sessionID != "" {
+		if handler, ok := app.getApprover().(*PermissionHandler); ok && sessionID != "" {
 			for _, p := range handler.PendingBySession(sessionID) {
 				items = append(items, map[string]any{
 					"request_id": p.RequestID,
@@ -568,28 +628,11 @@ func newHTTPMux(app *App) *http.ServeMux {
 		json.NewEncoder(w).Encode(map[string]any{"pending": len(items) > 0, "items": items})
 	})
 
-	// POST /plan/confirm — 计划确认端点
-	// 前端接收到 plan_confirm SSE 事件后，通过此端点返回用户确认。
+	// POST /plan/confirm — 保留端点（计划确认协议未启用，固定 404）。
 	mux.HandleFunc("POST /plan/confirm", func(w http.ResponseWriter, r *http.Request) {
-		var req protocol.PlanConfirmAnswer
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, "无效的请求体", http.StatusBadRequest)
-			return
-		}
-
-		// 使用 PlanConfirmHandler 处理确认
-		var resolved bool
-		if planConfirmHandler := app.planConfirmHandler; planConfirmHandler != nil {
-			resolved = planConfirmHandler.Resolve(req.RequestID, req.Confirm)
-		}
-
 		w.Header().Set("Content-Type", "application/json")
-		if resolved {
-			json.NewEncoder(w).Encode(map[string]any{"status": "ok", "resolved": true, "confirmed": req.Confirm})
-		} else {
-			w.WriteHeader(http.StatusNotFound)
-			json.NewEncoder(w).Encode(map[string]any{"status": "error", "message": "请求未找到或已过期"})
-		}
+		w.WriteHeader(http.StatusNotFound)
+		json.NewEncoder(w).Encode(map[string]any{"status": "error", "message": "请求未找到或已过期"})
 	})
 
 	// POST /interrupt — 中断执行端点
@@ -616,7 +659,7 @@ func newHTTPMux(app *App) *http.ServeMux {
 			json.NewEncoder(w).Encode(map[string]any{"status": "ok", "agent_id": req.AgentID})
 			return
 		}
-		interruptHandler := app.interruptHandler
+		interruptHandler := app.getInterruptHandler()
 		if interruptHandler == nil {
 			http.Error(w, "未启用中断处理（SetInterruptHandler）", http.StatusNotImplemented)
 			return
@@ -658,27 +701,29 @@ func newHTTPMux(app *App) *http.ServeMux {
 			json.NewEncoder(w).Encode(map[string]any{"status": "ok", "agent_id": req.AgentID, "steered": true})
 			return
 		}
-		if app.config.steering == nil {
+		steering := app.Steering()
+		if steering == nil {
 			http.Error(w, "未启用插话通道（WithSteering）", http.StatusNotImplemented)
 			return
 		}
-		item := app.config.steering.Enqueue(sessionID, req.Message)
+		item := steering.Enqueue(sessionID, req.Message)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"status":  "ok",
 			"id":      item.ID,
-			"pending": app.config.steering.PendingQueued(sessionID),
+			"pending": steering.PendingQueued(sessionID),
 		})
 	})
 
 	// GET /queue — 查看排队消息（WithSteering，队头在前，含条目 ID）。
 	mux.HandleFunc("GET /queue", func(w http.ResponseWriter, r *http.Request) {
-		if app.config.steering == nil {
+		steering := app.Steering()
+		if steering == nil {
 			http.Error(w, "未启用插话通道（WithSteering）", http.StatusNotImplemented)
 			return
 		}
 		sessionID := r.URL.Query().Get("session_id")
-		items := app.config.steering.ListQueued(sessionID)
+		items := steering.ListQueued(sessionID)
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
 			"pending": len(items),
@@ -690,7 +735,8 @@ func newHTTPMux(app *App) *http.ServeMux {
 	// 返回原文，供宿主「撤回输入框编辑」或「立即发送」复用；ID 不存在
 	// 返回 404（可能已被 drain 消费或别的端撤回）。
 	mux.HandleFunc("POST /queue/remove", func(w http.ResponseWriter, r *http.Request) {
-		if app.config.steering == nil {
+		steering := app.Steering()
+		if steering == nil {
 			http.Error(w, "未启用插话通道（WithSteering）", http.StatusNotImplemented)
 			return
 		}
@@ -702,7 +748,7 @@ func newHTTPMux(app *App) *http.ServeMux {
 			http.Error(w, "session_id 与 item_id 字段必填", http.StatusBadRequest)
 			return
 		}
-		text, ok := app.config.steering.RemoveQueued(req.SessionID, req.ItemID)
+		text, ok := steering.RemoveQueued(req.SessionID, req.ItemID)
 		w.Header().Set("Content-Type", "application/json")
 		if !ok {
 			w.WriteHeader(http.StatusNotFound)
@@ -861,10 +907,13 @@ func newHTTPMux(app *App) *http.ServeMux {
 
 	// GET /health — 健康检查
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
+		app.mu.RLock()
+		toolCount := len(app.tools)
+		app.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(healthResponse{
 			Status: "ok",
-			Tools:  len(app.tools),
+			Tools:  toolCount,
 		})
 	})
 
@@ -1003,6 +1052,7 @@ func newHTTPMux(app *App) *http.ServeMux {
 			http.Error(w, "task system not enabled", http.StatusServiceUnavailable)
 			return
 		}
+		store = routeTaskStore(store, r.URL.Query().Get("session_id"))
 		if err := store.Delete(id); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -1464,31 +1514,36 @@ func (a *App) installInteractionRouting() {
 	if !enabled {
 		return
 	}
-	if ph, ok := approver.(*PermissionHandler); ok {
-		ph.setRouter(func(req *PermissionRequest) bool {
-			return a.publishSessionEvent(req.SessionID, Event{
-				Type:       EventNeedApproval,
-				RequestID:  req.RequestID,
-				ToolName:   req.ToolName,
-				ToolInput:  req.ToolInput,
-				Permission: req.Permission,
-				AgentPath:  req.AgentPath,
-				ToolUseID:  req.ToolUseID,
+		if ph, ok := approver.(*PermissionHandler); ok {
+			ph.setRouter(func(req *PermissionRequest) bool {
+				ev := Event{
+					Type:       EventNeedApproval,
+					RequestID:  req.RequestID,
+					ToolName:   req.ToolName,
+					ToolInput:  req.ToolInput,
+					Permission: req.Permission,
+					AgentPath:  req.AgentPath,
+					ToolUseID:  req.ToolUseID,
+				}
+				// 优先经 runSinks 注入当前运行的事件队列，保证审批请求严格排在
+				// 同一次工具调用的 EventToolStart 之后再落入会话日志；无活跃
+				// 运行时回退直写会话日志。
+				return a.runSinks.emit(req.SessionID, ev) || a.publishSessionEvent(req.SessionID, ev)
 			})
-		})
-	}
-	if ask != nil {
-		ask.setRouter(func(req *AskUserRequest) bool {
-			return a.publishSessionEvent(req.SessionID, Event{
-				Type:      EventAskUser,
-				RequestID: req.RequestID,
-				Question:  req.Question,
-				Payload:   req.Payload,
-				AgentPath: req.AgentPath,
-				ToolUseID: req.ToolUseID,
+		}
+		if ask != nil {
+			ask.setRouter(func(req *AskUserRequest) bool {
+				ev := Event{
+					Type:      EventAskUser,
+					RequestID: req.RequestID,
+					Question:  req.Question,
+					Payload:   req.Payload,
+					AgentPath: req.AgentPath,
+					ToolUseID: req.ToolUseID,
+				}
+				return a.runSinks.emit(req.SessionID, ev) || a.publishSessionEvent(req.SessionID, ev)
 			})
-		})
-	}
+		}
 }
 
 // String 返回事件类型名称（用于 SSE 序列化）。
@@ -1582,6 +1637,3 @@ func permissionModeFromString(s string) (PermissionModeOption, bool) {
 		return PermissionDefault, false
 	}
 }
-
-// 确保 App 间接实现 http.Handler
-var _ context.Context = context.Background()

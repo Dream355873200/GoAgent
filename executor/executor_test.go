@@ -50,72 +50,72 @@ func TestPartitionClasses(t *testing.T) {
 	}
 }
 
-// 调度：只读工具可在独占工具运行期间启动；并行工具不能。
-func TestStreamingReadOnlyOverlapsExclusive(t *testing.T) {
+// 调度：独占工具运行期间与任何工具（包括只读与并行安全）互斥；独占完成后，
+// 后续并行/只读工具恢复并发执行，不会永久退化为串行。
+func TestStreamingExclusiveIsolationAndParallelResume(t *testing.T) {
 	e := New(Config{MaxConcurrency: 4})
 	se := NewStreamingExecutor(e)
 
-	var mu sync.Mutex
-	running := 0
-	maxSeen := 0
-
-	block := make(chan struct{})
+	blockWrite := make(chan struct{})
+	writeStarted := make(chan struct{}, 1)
 	started := make(chan string, 8)
+	parallelGate := make(chan struct{})
+	parallelEntered := make(chan struct{}, 2)
 
-	slowExclusive := ToolCall{
+	se.Add(context.Background(), ToolCall{
 		ID: "w1", Name: "write", Class: ClassExclusive, Input: raw(t, nil),
 		Execute: func(ctx context.Context, _ json.RawMessage) (string, error) {
-			started <- "write"
-			<-block // 阻塞直到测试放行
-			return "ok", nil
-		},
-	}
-	readOnly := ToolCall{
-		ID: "r1", Name: "read", Class: ClassReadOnly, Input: raw(t, nil),
-		Execute: func(ctx context.Context, _ json.RawMessage) (string, error) {
-			mu.Lock()
-			running++
-			if running > maxSeen {
-				maxSeen = running
-			}
-			mu.Unlock()
-			started <- "read"
-			time.Sleep(20 * time.Millisecond)
-			mu.Lock()
-			running--
-			mu.Unlock()
-			return "ok", nil
-		},
-	}
-
-	se.Add(context.Background(), slowExclusive)
-	<-started // write 已启动
-	// 独占运行期间：只读应能启动，并行安全不能。
-	se.Add(context.Background(), readOnly)
-	se.Add(context.Background(), ToolCall{
-		ID: "p1", Name: "parallel", Class: ClassParallel, Input: raw(t, nil),
-		Execute: func(ctx context.Context, _ json.RawMessage) (string, error) {
-			started <- "parallel"
+			writeStarted <- struct{}{}
+			<-blockWrite
 			return "ok", nil
 		},
 	})
+	<-writeStarted
+
+	// 独占运行期间提交只读与两个并行工具：三者均必须等待 write 完成。
+	se.Add(context.Background(), ToolCall{
+		ID: "r1", Name: "read", Class: ClassReadOnly, Input: raw(t, nil),
+		Execute: func(ctx context.Context, _ json.RawMessage) (string, error) {
+			started <- "read"
+			return "ok", nil
+		},
+	})
+	for _, id := range []string{"p1", "p2"} {
+		pid := id
+		se.Add(context.Background(), ToolCall{
+			ID: pid, Name: pid, Class: ClassParallel, Input: raw(t, nil),
+			Execute: func(ctx context.Context, _ json.RawMessage) (string, error) {
+				started <- pid
+				parallelEntered <- struct{}{}
+				<-parallelGate
+				return "ok", nil
+			},
+		})
+	}
 
 	select {
 	case s := <-started:
-		if s != "read" {
-			t.Fatalf("只读工具应在独占工具运行期间启动, got %s", s)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("只读工具未被调度")
+		t.Fatalf("独占工具运行期间不应启动 %s", s)
+	case <-time.After(100 * time.Millisecond):
 	}
-	if len(started) > 0 {
-		t.Fatal("并行安全工具不应在独占工具运行期间启动")
-	}
-	close(block)
 
-	results := se.Wait(context.Background())
-	if len(results) != 3 {
-		t.Fatalf("应有 3 个结果, got %d", len(results))
+	// 放行独占工具后，p1 与 p2 应同时进入执行（若 allConcurrent 未恢复会死锁）。
+	close(blockWrite)
+	waitDone := make(chan []ToolResult, 1)
+	go func() { waitDone <- se.Wait(context.Background()) }()
+
+	for i := 0; i < 2; i++ {
+		select {
+		case <-parallelEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("独占结束后并行工具未恢复并发（疑似永久串行化）")
+		}
+	}
+	close(parallelGate)
+
+	results := <-waitDone
+	if len(results) != 4 {
+		t.Fatalf("应有 4 个结果, got %d", len(results))
 	}
 }
 

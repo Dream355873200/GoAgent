@@ -18,9 +18,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Dream355873200/GoAgent/internal/safename"
 	"github.com/Dream355873200/GoAgent/message"
 	"github.com/Dream355873200/GoAgent/provider"
 	"github.com/Dream355873200/GoAgent/statedir"
+	"unicode/utf8"
 )
 
 // Config 配置 SessionMemory 的提取阈值。
@@ -33,6 +35,9 @@ type Config struct {
 	ToolCallsBetweenUpdates int
 	// MemoryDir 是会话记忆文件存放目录。
 	MemoryDir string
+	// SessionID 当前会话 ID（非空时按会话隔离写入 <MemoryDir>/<sessionID>.md，
+	// 防止并发会话互相覆写或污染 AutoMemory 的 MEMORY.md）。
+	SessionID string
 	// MaxSectionTokens 是单个 section 的最大 token 数。默认 2000。
 	MaxSectionTokens int
 	// MaxTotalTokens 是整个记忆文件的最大 token 数。默认 12000。
@@ -123,16 +128,19 @@ func (sm *SessionMemory) MaybeExtract(ctx context.Context, messages []message.Me
 	sm.extractionStartedAt = time.Now()
 	sm.mu.Unlock()
 
-	// 异步执行提取。
+	// 异步执行提取：脱离当前请求取消信号（避免单轮结束立即中止后台提取），
+	// 并施加独立超时上限。
 	msgsCopy := make([]message.Message, len(messages))
 	copy(msgsCopy, messages)
+	bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 	go func() {
+		defer cancel()
 		defer func() {
 			sm.mu.Lock()
 			sm.extractionInProgress = false
 			sm.mu.Unlock()
 		}()
-		_ = sm.extract(ctx, msgsCopy)
+		_ = sm.extract(bgCtx, msgsCopy)
 	}()
 }
 
@@ -257,12 +265,19 @@ func (sm *SessionMemory) extract(ctx context.Context, messages []message.Message
 	return nil
 }
 
-// memoryFilePath 返回会话记忆文件路径。
+// memoryFilePath 返回会话记忆文件路径。指定 SessionID 时按会话隔离，避免并发会话
+// 互相覆写；未指定时回退单文件 MEMORY.md。
 func (sm *SessionMemory) memoryFilePath() string {
-	if sm.cfg.MemoryDir != "" {
-		return filepath.Join(sm.cfg.MemoryDir, "MEMORY.md")
+	base := sm.cfg.MemoryDir
+	if base == "" {
+		base = statedir.Join("", ".session-memory")
 	}
-	return statedir.Join("", ".session-memory", "MEMORY.md")
+	if sm.cfg.SessionID != "" {
+		if path, err := safename.Join("会话 ID", base, sm.cfg.SessionID, ".md"); err == nil {
+			return path
+		}
+	}
+	return filepath.Join(base, "MEMORY.md")
 }
 
 // LoadContent 返回当前会话记忆内容。
@@ -435,17 +450,19 @@ func flushSection(header string, lines []string, maxChars int) ([]string, bool) 
 	return keptLines, true
 }
 
-// truncateForLimits 截断超限的 section。
+// truncateForLimits 截断超限的 section，按 UTF-8 字符边界安全截断。
 func truncateForLimits(content string, maxSectionTokens, maxTotalTokens int) string {
 	maxSectionChars := maxSectionTokens * 4
 	truncated, _ := TruncateForCompact(content, maxSectionChars)
 
-	// 检查总 token 数。
-	totalChars := len(truncated)
-	maxTotalChars := maxTotalTokens * 4
-	if totalChars > maxTotalChars {
-		// 需要进一步截断，保留前 maxTotalChars 个字符。
-		truncated = truncated[:maxTotalChars] + "\n\n[... 记忆文件因总长度限制被截断 ...]"
+	// 检查总长度，避免切断多字节 UTF-8 字符。
+	maxTotalBytes := maxTotalTokens * 4
+	if len(truncated) > maxTotalBytes {
+		cut := maxTotalBytes
+		for cut > 0 && !utf8.RuneStart(truncated[cut]) {
+			cut--
+		}
+		truncated = truncated[:cut] + "\n\n[... 记忆文件因总长度限制被截断 ...]"
 	}
 	return truncated
 }

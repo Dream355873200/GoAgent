@@ -22,7 +22,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/Dream355873200/GoAgent/compaction"
+	"github.com/Dream355873200/GoAgent/agent"
 	"github.com/Dream355873200/GoAgent/internal/loop"
 	"github.com/Dream355873200/GoAgent/permission"
 	"github.com/Dream355873200/GoAgent/provider"
@@ -105,74 +105,67 @@ func Run(ctx context.Context, cfg Config, task string) (string, error) {
 
 	leader := cfg.Leader
 	leader.Tools = leaderTools
-	l := buildLoop(ctx, leader, cfg)
-
-	var final strings.Builder
-	var lastErr error
-	for ev := range l.Run(ctx, task) {
-		switch ev.Type {
-		case loop.EvtTextDelta:
-			final.WriteString(ev.Text)
-			notify(cfg, "leader", "text", ev.Text)
-		case loop.EvtThinking:
-			notify(cfg, "leader", "thinking", ev.Thinking)
-		case loop.EvtToolStart:
-			notify(cfg, "leader", "tool", ev.ToolName)
-		case loop.EvtError:
-			lastErr = ev.Error
-			notify(cfg, "leader", "error", fmt.Sprint(ev.Error))
-		case loop.EvtCustom:
-			loop.EmitFromTool(ctx, ev)
-		}
-	}
-	return finish(ctx, "队长", final.String(), lastErr)
+	return runViaRunner(ctx, cfg, leader, "队长", task)
 }
 
-// finish 统一运行结果：被取消时返回 ctx 的错误；模型报错且没有任何产出时
-// 返回该错误（此前错误被吞掉，调用方拿到一个空字符串当作成功）。
-func finish(ctx context.Context, who, text string, lastErr error) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	if lastErr != nil && strings.TrimSpace(text) == "" {
-		return "", fmt.Errorf("%s执行失败: %w", who, lastErr)
-	}
-	return text, nil
-}
-
-// runMember 运行单个成员的轻量循环（角色卡 + 共享背景 + 微/自动压缩）。
+// runMember 通过统一的 agent.Runner 运行单个成员（角色卡 + 共享背景 + 微/自动压缩），
+// 与子代理共享同一套执行引擎、panic 恢复与截断续写逻辑。
 func runMember(ctx context.Context, cfg Config, member MemberRuntime, task string) (string, error) {
 	if strings.TrimSpace(task) == "" {
 		return "", fmt.Errorf("任务说明不能为空")
 	}
-	l := buildLoop(ctx, member, cfg)
+	return runViaRunner(ctx, cfg, member, "成员 "+member.Name+" ", task)
+}
 
-	var final strings.Builder
-	var lastErr error
-	for ev := range l.Run(ctx, task) {
-		switch ev.Type {
-		case loop.EvtThinking:
-			notify(cfg, member.Name, "thinking", ev.Thinking)
-		case loop.EvtProgress:
-			notify(cfg, member.Name, "progress", ev.Text)
-		case loop.EvtToolStart:
-			notify(cfg, member.Name, "tool", ev.ToolName)
-		case loop.EvtToolDone:
-			preview := ev.ToolResult
-			if len(preview) > 300 {
-				preview = preview[:300] + "…"
-			}
-			notify(cfg, member.Name, "tool_done", preview)
-		case loop.EvtError:
-			lastErr = ev.Error
-			notify(cfg, member.Name, "error", fmt.Sprint(ev.Error))
-		case loop.EvtTextDelta:
-			final.WriteString(ev.Text)
-		case loop.EvtCustom:
-			loop.EmitFromTool(ctx, ev)
-		}
+func runViaRunner(ctx context.Context, cfg Config, m MemberRuntime, label, task string) (string, error) {
+	prov, maxTurns := resolve(m)
+	sys := m.Role
+	if cfg.SharedContext != "" {
+		sys += "\n\n[团队共享背景]\n" + cfg.SharedContext
 	}
-	return finish(ctx, "成员 "+member.Name+" ", final.String(), lastErr)
+	tools := make([]agent.ToolDef, 0, len(m.Tools))
+	for _, t := range m.Tools {
+		tools = append(tools, agent.ToolDef{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: t.InputSchema,
+			Permission:  t.Permission,
+			Serial:      !t.Concurrent,
+			Execute:     t.ExecuteFn,
+		})
+	}
+	def := agent.Definition{
+		Name:         m.Name,
+		SystemPrompt: sys,
+		Tools:        tools,
+		MaxTurns:     maxTurns,
+		Provider:     prov,
+	}
+	runner := agent.NewRunner(prov).OnEvent(func(ev agent.AgentEvent) {
+		switch ev.Type {
+		case "text":
+			notify(cfg, m.Name, "text", ev.Text)
+		case "thinking":
+			notify(cfg, m.Name, "thinking", ev.Text)
+		case "tool_start":
+			notify(cfg, m.Name, "tool", ev.Tool)
+		case "tool_done":
+			notify(cfg, m.Name, "tool_done", ev.Result)
+		case "error":
+			notify(cfg, m.Name, "error", ev.Text)
+		}
+	})
+	res, err := runner.Run(ctx, def, task)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		if res != nil && strings.TrimSpace(res.FinalText) != "" {
+			return res.FinalText, nil
+		}
+		return "", fmt.Errorf("%s执行失败: %w", label, err)
+	}
+	return res.FinalText, nil
 }
 
 // notify 团队事件透出（OnEvent 回调 + 主对话流 subagent_progress 双通道）。
@@ -180,34 +173,6 @@ func notify(cfg Config, member, typ, text string) {
 	if cfg.OnEvent != nil {
 		cfg.OnEvent(Event{Member: member, Type: typ, Text: text})
 	}
-}
-
-// buildLoop 构建成员/队长的轻量循环：角色卡 + 共享背景 + 微/自动压缩，
-// 检查链与观测出口继承 ctx 所在的运行。微压缩裁剪过期工具结果（长任务
-// 质量/成本关键）；图片结果由压缩层的统一回收策略保护，不会被截断损坏。
-func buildLoop(ctx context.Context, m MemberRuntime, cfg Config) *loop.Loop {
-	shared := cfg.SharedContext
-	prov, maxTurns := resolve(m)
-
-	compCfg := compaction.Config{
-		AutoCompactThreshold: 0.8,
-		Layers:               []compaction.Layer{compaction.LayerMicro, compaction.LayerAuto},
-	}
-	compMgr := compaction.NewManager(compCfg)
-	compMgr.SetProvider(prov)
-
-	sys := m.Role
-	if shared != "" {
-		sys += "\n\n[团队共享背景]\n" + shared
-	}
-
-	return loop.NewChild(ctx, loop.Config{
-		Provider:     prov,
-		Tools:        m.Tools,
-		SystemPrompt: sys,
-		MaxTurns:     maxTurns,
-		Compaction:   compMgr,
-	})
 }
 
 func resolve(m MemberRuntime) (provider.Provider, int) {

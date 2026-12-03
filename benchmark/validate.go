@@ -9,6 +9,7 @@
 package benchmark
 
 import (
+	"context"
 	"fmt"
 )
 
@@ -23,14 +24,22 @@ import (
 // 会让终态断言在两端都挂——gold 端先报错，能发现但仍建议双端都
 // 采集（bad 的 State 也要真实——「故意留错文件」也是有效 bad 形态）。
 func ValidateCase(c Case, gold, bad TargetOutput) error {
-	goldPass, _, _, err := EvaluateCase(nil, c, gold)
+	return ValidateCaseContext(context.Background(), c, gold, bad)
+}
+
+// ValidateCaseContext 同 ValidateCase，允许传入带 Judge 等值的 ctx（避免含 judge 断言时传 nil ctx）。
+func ValidateCaseContext(ctx context.Context, c Case, gold, bad TargetOutput) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	goldPass, _, _, err := EvaluateCase(ctx, c, gold)
 	if err != nil {
 		return fmt.Errorf("case %q gold 端断言无法评估（case 损坏）: %w", c.ID, err)
 	}
 	if !goldPass {
 		return fmt.Errorf("case %q gold 端未全过：gold 都过不了的断言无法判定成功", c.ID)
 	}
-	badPass, _, _, err := EvaluateCase(nil, c, bad)
+	badPass, _, _, err := EvaluateCase(ctx, c, bad)
 	if err != nil {
 		return fmt.Errorf("case %q bad 端断言无法评估（case 损坏）: %w", c.ID, err)
 	}

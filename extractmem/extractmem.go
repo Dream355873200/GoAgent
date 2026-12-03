@@ -83,31 +83,50 @@ func (e *Extractor) Extract(ctx context.Context, messages []message.Message) (in
 		return 0, nil
 	}
 
-	// 追加到 MEMORY.md。
-	current := e.autoMem.LoadMain()
-	var newContent strings.Builder
-	if current != "" {
-		newContent.WriteString(current)
-		newContent.WriteString("\n\n")
-	}
-
+	// 在 AutoMemory 写锁下读取完整原始 MEMORY.md（绝不使用截断版 LoadMain 写回），
+	// 追加去重后的新条目并原子落盘，避免截断丢数据与并发写竞争。
 	added := 0
-	for _, entry := range entries {
-		// 简单去重：检查是否已存在。
-		if current != "" && strings.Contains(strings.ToLower(current), strings.ToLower(entry.Key)) {
-			continue
-		}
-		newContent.WriteString(fmt.Sprintf("- **%s**: %s\n", entry.Key, entry.Value))
-		added++
-	}
+	err = e.autoMem.UpdateMain(func(current string) (string, bool) {
+		trimmed := strings.TrimRight(current, "\n")
+		lowerCurrent := strings.ToLower(current)
 
-	if added > 0 {
-		if err := e.autoMem.SaveMain(newContent.String()); err != nil {
-			return 0, fmt.Errorf("保存记忆失败: %w", err)
+		var appendBuf strings.Builder
+		for _, entry := range entries {
+			line := fmt.Sprintf("- **%s**: %s", entry.Key, entry.Value)
+			if isDuplicateEntry(lowerCurrent, entry, line) {
+				continue
+			}
+			appendBuf.WriteString(line)
+			appendBuf.WriteByte('\n')
+			lowerCurrent += "\n" + strings.ToLower(line)
+			added++
 		}
+		if added == 0 {
+			return current, false
+		}
+		if trimmed == "" {
+			return appendBuf.String(), true
+		}
+		return trimmed + "\n\n" + appendBuf.String(), true
+	})
+	if err != nil {
+		return 0, fmt.Errorf("保存记忆失败: %w", err)
 	}
 
 	return added, nil
+}
+
+func isDuplicateEntry(lowerCurrent string, entry MemoryEntry, formattedLine string) bool {
+	if lowerCurrent == "" {
+		return false
+	}
+	// 通用回退标签（如 "备注"）按内容值判重，避免第一条备注后所有备注都被吞掉；
+	// 具名标签按 "**key**:" 精确前缀或整行判重，避免短子串误杀。
+	if entry.Key == "备注" {
+		return strings.Contains(lowerCurrent, strings.ToLower(entry.Value))
+	}
+	keyPrefix := strings.ToLower(fmt.Sprintf("**%s**:", entry.Key))
+	return strings.Contains(lowerCurrent, keyPrefix) || strings.Contains(lowerCurrent, strings.ToLower(formattedLine))
 }
 
 // MemoryEntry 是一条记忆。

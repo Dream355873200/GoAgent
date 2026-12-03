@@ -83,18 +83,19 @@ type AskUserHandler struct {
 	pending  sync.Map // requestID → *AskUserRequest
 	streams  *streamBus[*AskUserRequest]
 	nextID   atomic.Int64
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	closed   bool
+	done     chan struct{}
 	// router 把提问发布到会话事件日志（HTTP 模式安装，见 installSessionRouting）。
 	router func(*AskUserRequest) bool
 }
 
 // NewAskUserHandler 创建异步提问处理器。
-// bufSize 是请求 channel 的缓冲区大小，默认 16。
 func NewAskUserHandler() *AskUserHandler {
 	return &AskUserHandler{
 		requests: make(chan *AskUserRequest, 16),
 		streams:  newStreamBus[*AskUserRequest](),
+		done:     make(chan struct{}),
 	}
 }
 
@@ -125,14 +126,25 @@ func (h *AskUserHandler) Resolve(requestID string, answer string) bool {
 	return true
 }
 
-// Close 关闭请求 channel。在会话结束时调用。
+// Close 关闭请求通道、释放所有会话订阅并解除全部等待中的提问（幂等）。
 func (h *AskUserHandler) Close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !h.closed {
-		h.closed = true
-		close(h.requests)
+	if h.closed {
+		h.mu.Unlock()
+		return
 	}
+	h.closed = true
+	if h.done != nil {
+		close(h.done)
+	}
+	close(h.requests)
+	h.mu.Unlock()
+
+	h.streams.CloseAll()
+	h.pending.Range(func(k, _ any) bool {
+		h.pending.Delete(k)
+		return true
+	})
 }
 
 // Ask 实现 AskUserHandlerInterface 的同步提问回调（无会话信息）。
@@ -161,13 +173,14 @@ func (h *AskUserHandler) AskSession(sessionID string, question string, payload m
 // run（前端「提问期间点终止无效」的根因）。ctx 取消后迟到的回答被丢弃
 // （pending 已清理，Resolve 返回 false）。
 func (h *AskUserHandler) AskSessionCtx(ctx context.Context, sessionID string, question string, payload map[string]any) (string, error) {
-	h.mu.Lock()
+	h.mu.RLock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.RUnlock()
 		return "", fmt.Errorf("ask handler 已关闭")
 	}
 	router := h.router
-	h.mu.Unlock()
+	done := h.done
+	h.mu.RUnlock()
 
 	id := h.nextID.Add(1)
 	requestID := newRequestID("ask")
@@ -188,19 +201,32 @@ func (h *AskUserHandler) AskSessionCtx(ctx context.Context, sessionID string, qu
 	h.pending.Store(requestID, req)
 
 	if h.streams.Send(sessionID, req) || (router != nil && router(req)) {
-		return h.waitAnswer(ctx, requestID, responseCh)
+		return h.waitAnswer(ctx, requestID, responseCh, done)
 	}
 
-	// 兜底：无绑定连接（SDK 直连消费模式）。
+	// 兜底：无绑定连接（SDK 直连消费模式）。在 RLock 下发送，与 Close() 的写锁互斥。
+	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
+		h.pending.Delete(requestID)
+		return "", fmt.Errorf("ask handler 已关闭")
+	}
 	select {
 	case h.requests <- req:
+		h.mu.RUnlock()
 		// 等待前端回复。
-		return h.waitAnswer(ctx, requestID, responseCh)
+		return h.waitAnswer(ctx, requestID, responseCh, done)
+	case <-done:
+		h.mu.RUnlock()
+		h.pending.Delete(requestID)
+		return "", fmt.Errorf("ask handler 已关闭")
 	case <-ctx.Done():
+		h.mu.RUnlock()
 		h.pending.Delete(requestID)
 		return "", fmt.Errorf("提问随 run 中断取消: %w", ctx.Err())
 	default:
 		// Channel 满了，返回错误
+		h.mu.RUnlock()
 		h.pending.Delete(requestID)
 		return "", fmt.Errorf("ask 请求队列已满")
 	}
@@ -242,12 +268,15 @@ func (h *AskUserHandler) pendingAllBySession(sessionID string) []*AskUserRequest
 	return out
 }
 
-// waitAnswer 等待前端回答，ctx 取消（run 被中断）时立即解除阻塞。
-func (h *AskUserHandler) waitAnswer(ctx context.Context, requestID string, responseCh chan string) (string, error) {
+// waitAnswer 等待前端回答，ctx 取消或 handler 关闭时立即解除阻塞。
+func (h *AskUserHandler) waitAnswer(ctx context.Context, requestID string, responseCh chan string, done <-chan struct{}) (string, error) {
 	select {
 	case answer := <-responseCh:
 		h.pending.Delete(requestID)
 		return answer, nil
+	case <-done:
+		h.pending.Delete(requestID)
+		return "", fmt.Errorf("ask handler 已关闭")
 	case <-ctx.Done():
 		h.pending.Delete(requestID)
 		return "", fmt.Errorf("提问随 run 中断取消: %w", ctx.Err())

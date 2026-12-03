@@ -9,7 +9,6 @@ package cron
 import (
 	"context"
 	"fmt"
-	"math/rand"
 	"strconv"
 	"strings"
 	"sync"
@@ -180,14 +179,11 @@ func (s *Scheduler) check(now time.Time) {
 			continue
 		}
 
-		// 检查是否匹配当前时间。
+		// 检查是否匹配当前时间（同一分钟内绝不重复触发）。
 		if matches(job.Cron, now) {
-			// 添加 jitter。
-			jitter := calculateJitter(job)
-			fireTime := now.Add(jitter)
-
-			// 只在 jitter 后仍匹配时触发。
-			if job.LastFired == nil || fireTime.Sub(*job.LastFired) > 50*time.Second {
+			sameMinute := job.LastFired != nil &&
+				job.LastFired.Truncate(time.Minute).Equal(now.Truncate(time.Minute))
+			if !sameMinute {
 				toFire = append(toFire, job)
 				t := now
 				job.LastFired = &t
@@ -210,18 +206,6 @@ func (s *Scheduler) check(now time.Time) {
 			s.onFire(job)
 		}
 	}
-}
-
-// calculateJitter 计算任务的 jitter。
-func calculateJitter(job *Job) time.Duration {
-	if !job.Recurring {
-		// 一次性任务: :00/:30 时 ±90s。
-		return time.Duration(rand.Intn(90)) * time.Second
-	}
-	// 循环任务: ±10% period, 最大 15 分钟。
-	maxJitter := 15 * time.Minute
-	jitter := time.Duration(rand.Intn(int(maxJitter.Seconds()))) * time.Second
-	return jitter
 }
 
 // cronField 表示 cron 表达式的一个字段。
@@ -274,15 +258,25 @@ func parseField(field string, min, max int) (cronField, error) {
 			continue
 		}
 
-		// 处理 N-M 范围。
+		// 处理 N-M 范围（支持 N-M/step）。
 		if strings.Contains(part, "-") {
-			rangeParts := strings.SplitN(part, "-", 2)
+			rangeExpr := part
+			step := 1
+			if slash := strings.IndexByte(part, '/'); slash >= 0 {
+				var err error
+				step, err = strconv.Atoi(part[slash+1:])
+				if err != nil || step <= 0 {
+					return cronField{}, fmt.Errorf("无效步进: %s", part)
+				}
+				rangeExpr = part[:slash]
+			}
+			rangeParts := strings.SplitN(rangeExpr, "-", 2)
 			low, err1 := strconv.Atoi(rangeParts[0])
 			high, err2 := strconv.Atoi(rangeParts[1])
-			if err1 != nil || err2 != nil || low > high {
+			if err1 != nil || err2 != nil || low > high || low < min || high > max {
 				return cronField{}, fmt.Errorf("无效范围: %s", part)
 			}
-			for i := low; i <= high; i++ {
+			for i := low; i <= high; i += step {
 				values[i] = true
 			}
 			continue

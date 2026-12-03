@@ -137,6 +137,14 @@ func subApp(t *testing.T, prov *agentScript, probe func(ctx Context) (string, er
 	return app
 }
 
+func collect(ch <-chan Event) []Event {
+	var out []Event
+	for ev := range ch {
+		out = append(out, ev)
+	}
+	return out
+}
+
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)

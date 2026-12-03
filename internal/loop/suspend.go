@@ -30,15 +30,15 @@ const (
 	SuspendUser SuspendReason = "user"
 )
 
-// SuspendGate 是挂起/恢复的门闩：loop 在挂起点调用 Wait 阻塞，
-// 外部（审批系统/HTTP handler）调用 Resume 唤醒或 Terminate 终止。
-//
-// 一个 Gate 服务一次挂起；重复使用时每轮 Wait 前先 Reset。
+// SuspendGate 是挂起/恢复的门闩：外部（审批系统/HTTP handler）调用 Suspend()
+// 发起挂起，loop 在挂起点检测到后调用 Wait 阻塞，外部调用 Resume 唤醒或
+// Terminate 终止。支持多轮重复挂起与恢复。
 type SuspendGate struct {
-	mu      sync.Mutex
-	resume  chan struct{}
-	killed  chan struct{}
-	waiting bool
+	mu        sync.Mutex
+	resume    chan struct{}
+	killed    chan struct{}
+	suspended bool // 外部已请求挂起（尚未被 Resume/Terminate 解除）
+	waiting   bool // 循环当前正阻塞在 Wait 内
 }
 
 // NewSuspendGate 创建挂起门闩。
@@ -49,22 +49,43 @@ func NewSuspendGate() *SuspendGate {
 	}
 }
 
+// Suspend 发起挂起请求（幂等）：循环到达下一个检查点时会进入 Wait 阻塞，
+// 直到外部调用 Resume() 唤醒或 Terminate() 终止。
+func (g *SuspendGate) Suspend() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.suspended {
+		return
+	}
+	g.suspended = true
+	select {
+	case <-g.resume:
+		g.resume = make(chan struct{})
+	default:
+	}
+}
+
+// ShouldSuspend 报告是否已挂起（外部调用了 Suspend 或已有协程处于 Wait）。
+func (g *SuspendGate) ShouldSuspend() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.suspended || g.waiting
+}
+
 // Wait 阻塞等待外部信号。返回：
 //   - resumed=true：Resume 被调用，循环应继续；
 //   - resumed=false, err=nil：ctx 被取消（用户终止），循环应走终止路径；
 //   - resumed=false, err!=nil：Terminate 被调用（携带终止原因）。
-//
-// 若从未挂起就先 Resume（信号早到），Wait 立即返回 true（信号缓存）。
 func (g *SuspendGate) Wait(ctx context.Context) (resumed bool, err error) {
 	g.mu.Lock()
-	if !g.waiting {
-		// 复位信号（上一轮挂起的残留）或预热信号：重建 channel。
+	if !g.suspended && !g.waiting {
 		select {
 		case <-g.resume:
+			g.resume = make(chan struct{})
 		default:
 		}
-		g.resume = make(chan struct{})
 	}
+	g.suspended = true
 	g.waiting = true
 	resumeCh, killCh := g.resume, g.killed
 	g.mu.Unlock()
@@ -73,28 +94,32 @@ func (g *SuspendGate) Wait(ctx context.Context) (resumed bool, err error) {
 	case <-resumeCh:
 		g.mu.Lock()
 		g.waiting = false
+		g.suspended = false
 		g.mu.Unlock()
 		return true, nil
 	case <-killCh:
 		g.mu.Lock()
 		g.waiting = false
+		g.suspended = false
 		g.mu.Unlock()
 		return false, ErrSuspendTerminated
 	case <-ctx.Done():
 		g.mu.Lock()
 		g.waiting = false
+		g.suspended = false
 		g.mu.Unlock()
 		return false, nil
 	}
 }
 
-// Resume 唤醒挂起中的循环。返回 false = 当前没有挂起（或已唤醒）。
+// Resume 唤醒挂起中的循环或撤销待生效的挂起请求。返回 false = 当前未挂起。
 func (g *SuspendGate) Resume() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.waiting {
+	if !g.suspended && !g.waiting {
 		return false
 	}
+	g.suspended = false
 	select {
 	case <-g.resume:
 		return false // 已有未消费的唤醒信号
@@ -108,6 +133,7 @@ func (g *SuspendGate) Resume() bool {
 func (g *SuspendGate) Terminate() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.suspended = false
 	select {
 	case <-g.killed:
 		// 已终止（幂等）

@@ -167,15 +167,6 @@ func canceledResult(call ToolCall, why string) ToolResult {
 // ctx 已取消时不再启动工具；PreCheck 拒绝时直接返回错误结果；
 // 工具 panic 被恢复并转成错误结果。
 func (e *Executor) executeOne(ctx context.Context, call ToolCall) (res ToolResult) {
-	// 调用 ID 随 ctx 下发：工具据此把自身事件（如子 agent 进度）关联到
-	// 所属的 tool_use（observer.ToolCallIDFromContext）。
-	if call.ID != "" {
-		ctx = observer.WithToolCallID(ctx, call.ID)
-	}
-	if call.Context != nil {
-		ctx = call.Context(ctx)
-	}
-
 	defer func() {
 		if r := recover(); r != nil {
 			if e.onPanic != nil {
@@ -189,6 +180,15 @@ func (e *Executor) executeOne(ctx context.Context, call ToolCall) (res ToolResul
 			}
 		}
 	}()
+
+	// 调用 ID 随 ctx 下发：工具据此把自身事件（如子 agent 进度）关联到
+	// 所属的 tool_use（observer.ToolCallIDFromContext）。
+	if call.ID != "" {
+		ctx = observer.WithToolCallID(ctx, call.ID)
+	}
+	if call.Context != nil {
+		ctx = call.Context(ctx)
+	}
 
 	if ctx.Err() != nil {
 		return canceledResult(call, "已取消：工具尚未开始执行")
@@ -268,16 +268,21 @@ var CancelGrace = 3 * time.Second
 // 每个工具的结果只会从 Poll 或 Wait 中返回一次，调用方必须把两者的结果
 // 合并使用。
 type StreamingExecutor struct {
-	executor      *Executor
-	mu            sync.Mutex
-	pending       []ToolCall
-	running       int
-	allConcurrent bool
-	ctx           context.Context // 最近一次 Add/Wait 的 ctx，Poll 启动排队工具时使用
+	executor         *Executor
+	mu               sync.Mutex
+	pending          []ToolCall
+	running          int
+	runningExclusive int
+	ctx              context.Context // 最近一次 Add/Wait 的 ctx，Poll 启动排队工具时使用
 
-	completed   chan ToolResult
+	completed   chan completedTool
 	abandoned   chan struct{} // 关闭后，迟到的结果不再投递
 	abandonOnce sync.Once
+}
+
+type completedTool struct {
+	result ToolResult
+	class  Class
 }
 
 // NewStreamingExecutor 创建一个新的流式执行器。
@@ -286,28 +291,24 @@ func NewStreamingExecutor(exec *Executor) *StreamingExecutor {
 		exec = New(Config{})
 	}
 	return &StreamingExecutor{
-		executor:      exec,
-		completed:     make(chan ToolResult, 64),
-		abandoned:     make(chan struct{}),
-		allConcurrent: true,
-		ctx:           context.Background(),
+		executor:  exec,
+		completed: make(chan completedTool, 64),
+		abandoned: make(chan struct{}),
+		ctx:       context.Background(),
 	}
 }
 
 // Add 将工具调用排队执行。分级调度：
-// 只读工具在并发上限内随时可启动（含独占工具运行期间）；
-// 并行安全工具在无独占工具运行时可启动；独占工具等全部完成后独占。
+// 只读工具在并发上限内可并行（含与并行安全工具重叠），但在独占工具运行或排队期间等待，
+// 避免与写文件/命令执行产生读写竞态；并行安全工具在无独占工具运行/排队时可并行；
+// 独占工具待全部在途工具结束后独占执行，结束后恢复并行调度。
 func (se *StreamingExecutor) Add(ctx context.Context, call ToolCall) {
 	se.mu.Lock()
 	defer se.mu.Unlock()
 
 	se.ctx = ctx
 
-	if call.effect() == ClassExclusive {
-		se.allConcurrent = false
-	}
-
-	if se.canStartNow(call) {
+	if len(se.pending) == 0 && se.canStartNow(call) {
 		se.startTool(ctx, call)
 	} else {
 		se.pending = append(se.pending, call)
@@ -319,10 +320,10 @@ func (se *StreamingExecutor) Poll() []ToolResult {
 	var results []ToolResult
 	for {
 		select {
-		case r := <-se.completed:
-			results = append(results, r)
+		case c := <-se.completed:
+			results = append(results, c.result)
 			se.mu.Lock()
-			se.running--
+			se.onFinishLocked(c.class)
 			se.drainPending(se.ctx)
 			se.mu.Unlock()
 		default:
@@ -352,10 +353,10 @@ func (se *StreamingExecutor) Wait(ctx context.Context) []ToolResult {
 		}
 
 		select {
-		case r := <-se.completed:
-			results = append(results, r)
+		case c := <-se.completed:
+			results = append(results, c.result)
 			se.mu.Lock()
-			se.running--
+			se.onFinishLocked(c.class)
 			se.mu.Unlock()
 		case <-ctx.Done():
 			se.mu.Lock()
@@ -379,15 +380,22 @@ func (se *StreamingExecutor) waitRunning(grace time.Duration) []ToolResult {
 			return results
 		}
 		select {
-		case r := <-se.completed:
-			results = append(results, r)
+		case c := <-se.completed:
+			results = append(results, c.result)
 			se.mu.Lock()
-			se.running--
+			se.onFinishLocked(c.class)
 			se.mu.Unlock()
 		case <-timer.C:
 			se.abandonOnce.Do(func() { close(se.abandoned) })
 			return results
 		}
+	}
+}
+
+func (se *StreamingExecutor) onFinishLocked(cls Class) {
+	se.running--
+	if cls == ClassExclusive && se.runningExclusive > 0 {
+		se.runningExclusive--
 	}
 }
 
@@ -412,26 +420,28 @@ func (se *StreamingExecutor) Discard() {
 }
 
 func (se *StreamingExecutor) canStartNow(call ToolCall) bool {
+	if se.running >= se.executor.maxConcurrency {
+		return false
+	}
 	switch call.effect() {
-	case ClassReadOnly:
-		// 只读：无副作用，只受全局并发上限约束。
-		return se.running < se.executor.maxConcurrency
-	case ClassParallel:
-		if se.allConcurrent && se.running < se.executor.maxConcurrency {
-			return true
-		}
-		return se.running == 0
+	case ClassReadOnly, ClassParallel:
+		// 独占工具运行期间不与任何其他工具重叠；独占结束后恢复并行。
+		return se.runningExclusive == 0
 	default: // ClassExclusive
 		return se.running == 0
 	}
 }
 
 func (se *StreamingExecutor) startTool(ctx context.Context, call ToolCall) {
+	cls := call.effect()
 	se.running++
+	if cls == ClassExclusive {
+		se.runningExclusive++
+	}
 	go func() {
 		result := se.executor.executeOne(ctx, call)
 		select {
-		case se.completed <- result:
+		case se.completed <- completedTool{result: result, class: cls}:
 		case <-se.abandoned:
 		}
 	}()

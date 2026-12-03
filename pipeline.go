@@ -28,7 +28,6 @@ import (
 	"github.com/Dream355873200/GoAgent/internal/loop"
 	"github.com/Dream355873200/GoAgent/internal/safename"
 	"github.com/Dream355873200/GoAgent/observer"
-	"github.com/Dream355873200/GoAgent/permission"
 	"github.com/Dream355873200/GoAgent/prompts"
 	"github.com/Dream355873200/GoAgent/provider"
 )
@@ -582,9 +581,6 @@ type pipelineNodeState struct {
 	PipelineNode
 	// started 只由调度器（Run 所在的 goroutine）读写。
 	started bool
-
-	// nodeCtx 节点执行时的 context（包含注入的 queues、SharedData 等）。
-	nodeCtx context.Context
 
 	// 审核节点的未完成工作量（受 pipeline.pendingMu 保护）：队列累计接受的
 	// 任务数 − processed + inReview。降到 0 且上游都已关闭队列时，节点关闭
@@ -1451,9 +1447,6 @@ func (p *pipeline) runNode(ctx context.Context, nodeName string) {
 		}
 	}
 
-	// 保存 nodeCtx 供 reject 重试时复用。
-	node.nodeCtx = nodeCtx
-
 	// Message 惰性求值：此刻 DependsOn 已全部满足，上游产出已落地，
 	// 拿到的是真实状态而非构造 pipeline 时的空快照。详见 MessageFunc 字段注释。
 	if node.MessageFunc != nil {
@@ -1658,17 +1651,7 @@ func (p *pipeline) buildLightweightLoop(agentDef *PipelineAgentDef, nodeCtx cont
 
 	tools := make([]loop.ToolEntry, 0, len(agentDef.Tools))
 	for _, t := range agentDef.Tools {
-		def := t.Def
-		tools = append(tools, loop.ToolEntry{
-			Name:        t.Name,
-			Description: def.Description,
-			InputSchema: inputSchemaOf(def),
-			Permission:  permission.Level(def.Permission),
-			Concurrent:  def.Concurrent,
-			ExecuteFn: func(ctx context.Context, input json.RawMessage) (string, error) {
-				return def.call(ctx, input)
-			},
-		})
+		tools = append(tools, toLoopEntry(t.Name, t.Def, nil))
 	}
 
 	// 节点压缩：L2(Micro) + L4(Auto)。

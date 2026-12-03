@@ -30,121 +30,259 @@ type optionFunc func(c *appConfig)
 
 func (f optionFunc) apply(c *appConfig) { f(c) }
 
-// appConfig holds all configuration for an App.
+// SessionProfile 是单次会话解析出的多维度配置快照（供 WithSessionResolver 返回）。
+// 零值字段回退到 App 的全局默认配置；多租户/多模式宿主只需查一次表返回结构体，
+// 替代分别注册 9 个 WithSession* 回调。
+type SessionProfile struct {
+	WorkDir        string
+	Model          string
+	ThinkingEffort string
+	PromptDir      string
+	ProjectContext []string
+	RoleCard       string
+	PermissionMode *PermissionModeOption
+	ToolFilter     func(toolName string) bool
+	SubAgentTrace  func(ctx Context) string
+}
+
+// appConfig holds all configuration for an App, grouped internally by domain.
 type appConfig struct {
-	provider            provider.Provider
-	providerConfig      *ProviderConfig // Provider 配置（与 provider 二选一）
-	fallback            provider.Provider
+	providerConfig *ProviderConfig // Provider 配置（与 provider 二选一）
+	provider       provider.Provider
+	fallback       provider.Provider
+	thinkingEffort string // 思考强度档位（off/low/medium/high；空 = 不干预）
+
+	promptConfig
+	limitConfig
+	toolConfig
+	permissionConfig
+	sessionConfig
+	memoryConfig
+	observabilityConfig
+	runtimeConfig
+	httpAppConfig
+}
+
+type promptConfig struct {
 	systemPrompt        string
+	promptDir           string
+	projectContextFiles []string
+	enableGitStatus     bool // 是否在 system prompt 中注入 Git 状态（默认不启用）
+}
+
+type limitConfig struct {
 	maxTurns            int
 	maxConcurrency      int
-	memoryDir           string
-	projectContextFiles []string
-	approver            Approver
-	compaction          CompactionConfig
 	tokenBudget         int // 总 token 预算，0 表示无限
-	builtinTools        bool
-	toolKits            []ToolKit
-	sessionManager      *session.Manager
-	sessionWorkDirFn    func(sessionID string) string                       // 会话 → 工作目录解析（多会话多根目录）
-	sessionModelFn      func(sessionID string) string                       // 会话 → 模型覆盖（每会话记忆模型；空 = 全局默认）
-	sessionThinkingFn   func(sessionID string) string                       // 会话 → 思考档位覆盖（空 = 全局默认）
-	sessionProjectCtxFn func(sessionID string) []string                     // 会话 → 追加项目上下文文件
-	sessionPromptDirFn  func(sessionID string) string                       // 会话 → 提示词目录（覆盖全局）
-	sessionToolFilterFn func(sessionID, toolName string) bool               // 会话 → 工具可见性谓词（true 保留）
-	sessionRoleCardFn   func(sessionID string) string                       // 会话 → 角色卡（注入 system prompt；空 = 无）
-	subAgentTraceFn     func(ctx Context) string                            // 子代理轨迹目录（nil = 不落盘）
-	sessionPermModeFn   func(sessionID string) (PermissionModeOption, bool) // 会话 → 权限模式覆写（ok=false 回退全局）
-	sandbox             Sandbox                                             // 沙箱工厂（nil = 无沙箱，默认）
-	sandboxPolicy       Policy                                              // 沙箱默认策略（WithSandbox 时生效）
-	autoPersist         *bool                                               // nil 表示使用默认（true）
-	skipInputValidation bool                                                // true = 关闭工具入参 schema 校验
-	permissionMode      *permission.PermissionMode                          // nil 表示使用默认
-	permissionRules     *permission.RuleSet
-	permissionGuards    []permission.Guard // 外部策略链（单调：可拒不可放）
-	thinkingEffort      string             // 思考强度档位（off/low/medium/high；空 = 不干预）
-	hooks               []hooks.Hook       // 用户注册的 hooks
-	subAgentDefs        []agent.Definition // 子 agent 定义
-	sessionMemoryCfg    *sessionmem.Config // 会话记忆配置（nil 表示禁用）
-	// Observer 系统（可观测性）
-	observers         []observer.Observer // 观察者列表
-	costTracking      bool                // 是否启用成本追踪
-	analyticsTracking bool                // 是否启用分析追踪
+	skipInputValidation bool
+	compaction          CompactionConfig
+	postCompact         []compaction.ReminderSource
+}
 
-	// Store 接口（可注入自定义存储）
-	taskStore   task.StoreInterface
-	planStore   plan.StoreInterface
-	bgTaskStore bgtask.StoreInterface
-
-	// MCP 服务器配置
-	mcpServers []agent.MCPServerConfig
-
-	// 子系统开关（默认均不启用）
+type toolConfig struct {
+	builtinTools      bool
+	namedTools        []NamedTool
+	toolKits          []ToolKit
+	subAgentDefs      []agent.Definition
+	subagentStream    string
+	maxSubagents      int
+	mcpServers        []agent.MCPServerConfig
+	hooks             []hooks.Hook
 	enableTaskTools   bool
 	enablePlanTools   bool
 	enableAskTools    bool
 	enableBgTaskTools bool
 	enableIssueTools  bool
+	taskStore         task.StoreInterface
+	planStore         plan.StoreInterface
+	bgTaskStore       bgtask.StoreInterface
+}
 
-	// 动态注入开关
-	enableGitStatus bool // 是否在 system prompt 中注入 Git 状态（默认不启用）
+type permissionConfig struct {
+	approver         Approver
+	permissionMode   *permission.PermissionMode
+	permissionRules  *permission.RuleSet
+	permissionGuards []permission.Guard
+	yoloPromptFile   string
+	yoloDisabled     bool
+	yoloModel        string
+	classifier       permission.Classifier
+}
 
-	// 外部 prompt 目录（优先从此目录加载，找不到则 fallback 到嵌入默认值）
-	promptDir      string
-	yoloPromptFile string                // YOLO 分类 prompt 外部文件路径
-	yoloDisabled   bool                  // WithYoloClassifier(false)：不装配分类器
-	yoloModel      string                // 分类器使用的模型（空 = 主 provider 当前模型）
-	classifier     permission.Classifier // WithPermissionClassifier：替换 YOLO 分类器
+type sessionConfig struct {
+	sessionManager      *session.Manager
+	stateDir            string // 实例级状态目录名（空 = 回退 statedir.Name()）
+	autoPersist         *bool  // nil 表示使用默认（true）
+	sessionStream       *SessionStreamConfig
+	transcriptSink      func(sessionID string, msgs []message.Message)
+	sessionResolverFn   func(sessionID string) SessionProfile
+	sessionWorkDirFn    func(sessionID string) string
+	sessionModelFn      func(sessionID string) string
+	sessionThinkingFn   func(sessionID string) string
+	sessionProjectCtxFn func(sessionID string) []string
+	sessionPromptDirFn  func(sessionID string) string
+	sessionToolFilterFn func(sessionID, toolName string) bool
+	sessionRoleCardFn   func(sessionID string) string
+	subAgentTraceFn     func(ctx Context) string
+	sessionPermModeFn   func(sessionID string) (PermissionModeOption, bool)
+}
 
-	// 库内日志（WithLogger 注入；nil = slog.Default()）
-	logger *slog.Logger
+type memoryConfig struct {
+	memoryDir        string
+	sessionMemoryCfg *sessionmem.Config
+	retrieval        *RetrievalConfig
+}
 
-	// 测试模式（WithDebugMode）：loop 细节日志全量输出
-	debug bool
+type observabilityConfig struct {
+	observers         []observer.Observer
+	costTracking      bool
+	analyticsTracking bool
+	logger            *slog.Logger
+	debug             bool
+}
 
-	// 挂起/恢复（WithSuspend）：非 nil 时 loop 在每轮工具执行前检查
-	// 挂起门闩，宿主经 app.SuspendGate() 发起挂起/唤醒/终止。
-	// nil = 不启用挂起（默认，行为零变化）。
-	suspendGate *loop.SuspendGate
+type runtimeConfig struct {
+	sandbox       Sandbox
+	sandboxPolicy Policy
+	suspendGate   *loop.SuspendGate
+	steering      *SteeringHub
+}
 
-	// RAG 形态 1（WithRetrieval）：非 nil 时每次 run 前置检索，
-	// 命中内容拼进用户输入（agent 无感知）。nil = 不检索（默认）。
-	retrieval *RetrievalConfig
-
-	// HTTP 扩展路由（WithHTTPRoutes）：RunHTTP 构建的路由表之外由宿主
-	// 注册的额外端点（如领域通知端点）。路由表已含 /chat /tasks 等，
-	// 宿主路由与之冲突时后注册者生效（ServeMux 语义）。nil = 无扩展。
-	httpRoutes map[string]func(http.ResponseWriter, *http.Request)
-
-	// RunHTTP 安全配置（见 WithHTTPAuthToken / WithHTTPAllowedOrigins / WithHTTPInsecure）。
+type httpAppConfig struct {
+	httpRoutes         map[string]func(http.ResponseWriter, *http.Request)
 	httpAuthToken      string
 	httpAllowedOrigins []string
 	httpInsecure       bool
+	agui               AGUIConfig
+}
 
-	// 插话通道（WithSteering）：非 nil 时 RunSession 在 run 结束后自动
-	// 消费 queue 车道续跑，loop 在工具批结束边界注入 guide 车道，
-	// /chat 在会话忙时自动改走插话。nil = 不启用（默认，行为零变化）。
-	steering *SteeringHub
+// resolveSessionProfile 合并 WithSessionResolver 与单项 WithSession* 覆盖（单项优先）。
+func (c appConfig) resolveSessionProfile(sessionID string) SessionProfile {
+	var p SessionProfile
+	if sessionID == "" {
+		return p
+	}
+	if c.sessionResolverFn != nil {
+		p = c.sessionResolverFn(sessionID)
+	}
+	return p
+}
 
-	// 压缩后重注入源（WithPostCompactReminder）：每次实际压缩完成后
-	// 调用其 Reminders，把关键上下文（已读文件/宿主固定资产）重新
-	// 注入。nil = 不注入（默认）。
-	postCompact []compaction.ReminderSource
+func (c appConfig) resolveSessionWorkDir(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	if c.sessionWorkDirFn != nil {
+		if d := c.sessionWorkDirFn(sessionID); d != "" {
+			return d
+		}
+	}
+	return c.resolveSessionProfile(sessionID).WorkDir
+}
 
-	// 对话记录落地回调（WithTranscriptSink）：每个循环轮次完成及 run 结束时
-	// 以完整消息列表调用。nil = 不回调（默认）。
-	transcriptSink func(sessionID string, msgs []message.Message)
+func (c appConfig) resolveSessionModel(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	if c.sessionModelFn != nil {
+		if m := c.sessionModelFn(sessionID); m != "" {
+			return m
+		}
+	}
+	return c.resolveSessionProfile(sessionID).Model
+}
 
-	// 会话事件日志配置（WithSessionStream）。nil 时日志只在 HTTP 模式启用，
-	// 取默认上限。
-	sessionStream *SessionStreamConfig
+func (c appConfig) resolveSessionThinking(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	if c.sessionThinkingFn != nil {
+		if t := c.sessionThinkingFn(sessionID); t != "" {
+			return t
+		}
+	}
+	return c.resolveSessionProfile(sessionID).ThinkingEffort
+}
 
-	// 子代理治理（WithSubagentStream / WithMaxSubagents，见 subagents.go）。
-	subagentStream string
-	maxSubagents   int
+func (c appConfig) resolveSessionPromptDir(sessionID string) string {
+	if sessionID == "" {
+		return c.promptDir
+	}
+	if c.sessionPromptDirFn != nil {
+		if d := c.sessionPromptDirFn(sessionID); d != "" {
+			return d
+		}
+	}
+	if d := c.resolveSessionProfile(sessionID).PromptDir; d != "" {
+		return d
+	}
+	return c.promptDir
+}
 
-	// AG-UI 剖面（WithAGUI，见 agui.go）。
-	agui AGUIConfig
+func (c appConfig) resolveSessionProjectContext(sessionID string) []string {
+	if sessionID == "" {
+		return nil
+	}
+	var extra []string
+	if p := c.resolveSessionProfile(sessionID); len(p.ProjectContext) > 0 {
+		extra = append(extra, p.ProjectContext...)
+	}
+	if c.sessionProjectCtxFn != nil {
+		extra = append(extra, c.sessionProjectCtxFn(sessionID)...)
+	}
+	return extra
+}
+
+func (c appConfig) resolveSessionRoleCard(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	if c.sessionRoleCardFn != nil {
+		if card := c.sessionRoleCardFn(sessionID); card != "" {
+			return card
+		}
+	}
+	return c.resolveSessionProfile(sessionID).RoleCard
+}
+
+func (c appConfig) resolveSessionPermMode(sessionID string) (PermissionModeOption, bool) {
+	if sessionID == "" {
+		return 0, false
+	}
+	if c.sessionPermModeFn != nil {
+		if m, ok := c.sessionPermModeFn(sessionID); ok {
+			return m, true
+		}
+	}
+	if pm := c.resolveSessionProfile(sessionID).PermissionMode; pm != nil {
+		return *pm, true
+	}
+	return 0, false
+}
+
+func (c appConfig) resolveSessionToolFilter(sessionID string) func(toolName string) bool {
+	if sessionID == "" {
+		return nil
+	}
+	if c.sessionToolFilterFn != nil {
+		fn := c.sessionToolFilterFn
+		return func(toolName string) bool { return fn(sessionID, toolName) }
+	}
+	return c.resolveSessionProfile(sessionID).ToolFilter
+}
+
+func (c appConfig) resolveSubAgentTraceDir(ctx Context) string {
+	if c.subAgentTraceFn != nil {
+		if d := c.subAgentTraceFn(ctx); d != "" {
+			return d
+		}
+	}
+	if ctx.SessionID != "" {
+		if fn := c.resolveSessionProfile(ctx.SessionID).SubAgentTrace; fn != nil {
+			return fn(ctx)
+		}
+	}
+	return ""
 }
 
 // ProviderConfig 是 LLM Provider 的配置，可直接传给 New()。
@@ -204,12 +342,13 @@ func (cfg ProviderConfig) apply(c *appConfig) {
 
 func defaultConfig() appConfig {
 	return appConfig{
-		maxTurns:       100,
-		maxConcurrency: 10,
-		approver:       nil, // nil means use StdinApprover in CLI, auto-deny in SDK
-		compaction: CompactionConfig{
-			AutoCompactThreshold: 0.8,
-			MaxResultSize:        50_000,
+		limitConfig: limitConfig{
+			maxTurns:       100,
+			maxConcurrency: 10,
+			compaction: CompactionConfig{
+				AutoCompactThreshold: 0.8,
+				MaxResultSize:        50_000,
+			},
 		},
 	}
 }
@@ -301,6 +440,41 @@ func WithToolInputValidation(enabled bool) Option {
 func WithMaxConcurrency(n int) Option {
 	return optionFunc(func(c *appConfig) {
 		c.maxConcurrency = n
+	})
+}
+
+// WithSessionResolver 注册统一的会话配置解析函数（单次查询返回 SessionProfile），
+// 可替代分别注册多个 WithSession* 回调。各字段零值回退全局配置；若同时配置了
+// 单项 WithSession* 回调，单项优先。
+func WithSessionResolver(fn func(sessionID string) SessionProfile) Option {
+	return optionFunc(func(c *appConfig) {
+		c.sessionResolverFn = fn
+	})
+}
+
+// WithNamedTools 在构造阶段直接注册一组具名工具，无需空白导入 builtin 包：
+//
+//	app := goagent.New(
+//	    goagent.WithProvider(prov),
+//	    goagent.WithNamedTools(builtin.CoreTools()...),
+//	)
+func WithNamedTools(tools ...NamedTool) Option {
+	return optionFunc(func(c *appConfig) {
+		c.namedTools = append(c.namedTools, tools...)
+	})
+}
+
+// WithSteeringHub 注入外部构造的插话通道（避免 WithSteering() + app.Steering() 两步取回）。
+func WithSteeringHub(hub *SteeringHub) Option {
+	return optionFunc(func(c *appConfig) {
+		c.steering = hub
+	})
+}
+
+// WithSuspendGate 注入外部构造的挂起门闩（避免 WithSuspend() + app.SuspendGate() 两步取回）。
+func WithSuspendGate(gate *loop.SuspendGate) Option {
+	return optionFunc(func(c *appConfig) {
+		c.suspendGate = gate
 	})
 }
 
@@ -1241,19 +1415,15 @@ func WithPromptDir(dir string) Option {
 	})
 }
 
-// WithStateDir 设置框架在项目（工作）目录下存放运行状态的目录名，默认 ".yume"。
-// 会话存储（RunCLI / RunHTTP 自动创建时）、计划文件、后台任务输出、项目
-// skill（<目录>/commands）、worktree、会话记忆与动态 pipeline 快照都位于这个
-// 目录下。
-//
-// 这是进程级设置（等同 statedir.Set）：内置工具、skill 发现等不经过 App 配置
-// 的子系统同样按它寻址，同一进程中的多个 App 应使用相同的值。name 必须是
-// 单个路径段，不合法时 New 会 panic。
+// WithStateDir 设置当前 App 实例在项目（工作）目录下存放运行状态的目录名，
+// 默认回退 statedir.Name()（".yume"）。只作用于本 App 实例（不修改全局状态），
+// 多 App 并存时互不污染。name 必须是单个路径段，不合法时 New 会 panic。
 func WithStateDir(name string) Option {
 	return optionFunc(func(c *appConfig) {
-		if err := statedir.Set(name); err != nil {
+		if err := statedir.Validate(name); err != nil {
 			panic("goagent: WithStateDir: " + err.Error())
 		}
+		c.stateDir = name
 	})
 }
 

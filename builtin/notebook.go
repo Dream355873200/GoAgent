@@ -2,10 +2,12 @@
 package builtin
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/Dream355873200/GoAgent"
 )
@@ -26,21 +28,26 @@ func NotebookEditTool() goagent.ToolDef {
 		Permission:  goagent.Normal,
 		FileEdit:    true,
 		Execute: func(ctx goagent.Context, in NotebookEditInput) (string, error) {
-			return executeNotebookEdit(in)
+			return executeNotebookEdit(ctx, in)
 		},
 	}
 }
 
-func executeNotebookEdit(in NotebookEditInput) (string, error) {
+func executeNotebookEdit(ctx context.Context, in NotebookEditInput) (string, error) {
 	if in.Path == "" {
 		return "", fmt.Errorf("path 不能为空")
 	}
 
-	if filepath.Ext(in.Path) != ".ipynb" {
+	path, err := resolvePathChecked(ctx, in.Path, goagent.OpWrite)
+	if err != nil {
+		return "", err
+	}
+
+	if filepath.Ext(path) != ".ipynb" {
 		return "", fmt.Errorf("不是 .ipynb 文件")
 	}
 
-	data, err := os.ReadFile(in.Path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("读取文件失败: %w", err)
 	}
@@ -76,21 +83,10 @@ func executeNotebookEdit(in NotebookEditInput) (string, error) {
 		switch cellType {
 		case "code":
 			cell["cell_type"] = "code"
-			if source, ok := cell["source"].([]any); ok {
-				// 如果 source 是数组，替换第一行
-				if len(source) > 0 {
-					source[0] = in.NewCode
-				} else {
-					cell["source"] = []any{in.NewCode}
-				}
-			} else if source, ok := cell["source"].(string); ok {
-				cell["source"] = []any{source + "\n" + in.NewCode}
-			} else {
-				cell["source"] = []any{in.NewCode}
-			}
+			cell["source"] = splitNotebookLines(in.NewCode)
 		case "markdown":
 			cell["cell_type"] = "markdown"
-			cell["source"] = []any{in.NewCode}
+			cell["source"] = splitNotebookLines(in.NewCode)
 		}
 	}
 
@@ -100,11 +96,26 @@ func executeNotebookEdit(in NotebookEditInput) (string, error) {
 		return "", fmt.Errorf("JSON 序列化失败: %w", err)
 	}
 
-	if err := os.WriteFile(in.Path, output, 0644); err != nil {
+	if err := os.WriteFile(path, output, 0644); err != nil {
 		return "", fmt.Errorf("写入文件失败: %w", err)
 	}
 
-	return fmt.Sprintf("已编辑 Notebook %s 的单元格 %d", filepath.Base(in.Path), in.CellIdx), nil
+	return fmt.Sprintf("已编辑 Notebook %s 的单元格 %d", filepath.Base(path), in.CellIdx), nil
+}
+
+// splitNotebookLines 按 Jupyter .ipynb 规范拆分多行源码（除末行外每行保留末尾 "\n"）。
+func splitNotebookLines(code string) []any {
+	if code == "" {
+		return []any{}
+	}
+	raw := strings.SplitAfter(code, "\n")
+	out := make([]any, 0, len(raw))
+	for _, line := range raw {
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
 }
 
 // createNotebookCell 创建一个新的 notebook 单元格。
@@ -112,7 +123,7 @@ func createNotebookCell(cellType, source string) map[string]any {
 	cell := map[string]any{
 		"cell_type": cellType,
 		"metadata":  map[string]any{},
-		"source":    []any{source},
+		"source":    splitNotebookLines(source),
 	}
 
 	if cellType == "code" {

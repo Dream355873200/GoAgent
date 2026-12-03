@@ -162,7 +162,9 @@ func NewMemoryStore() *MemoryStore {
 func (ms *MemoryStore) Create(ctx context.Context, sess *Session) error {
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-	ms.sessions[sess.ID] = sess
+	cp := *sess
+	cp.Messages = append([]message.Message(nil), sess.Messages...)
+	ms.sessions[sess.ID] = &cp
 	return nil
 }
 

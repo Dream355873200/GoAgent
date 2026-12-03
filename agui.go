@@ -101,8 +101,52 @@ func (p *aguiParks) has(thread string) bool {
 
 // arm 登记停车并设置超时（超时后拒绝它的全部中断、前端工具得到超时错误）。
 func (p *aguiParks) arm(app *App, thread string, park *aguiPark) {
+	p.mu.Lock()
+	if p.parks == nil {
+		p.parks = map[string]*aguiPark{}
+	}
+	if old := p.parks[thread]; old != nil && old.timer != nil {
+		old.timer.Stop()
+	}
+	p.parks[thread] = park
 	park.timer = time.AfterFunc(app.aguiParkTimeout(), func() { p.expire(app, thread, park) })
-	p.put(thread, park)
+	p.mu.Unlock()
+}
+
+// cancel 撤销单个会话的停车记录并停止其计时器（CloseSession 调用）。
+func (p *aguiParks) cancel(app *App, thread string) {
+	park := p.take(thread)
+	if park == nil {
+		return
+	}
+	for id, kind := range park.interrupts {
+		app.resolveInterrupt(thread, id, kind, aguiAnswer{reason: "会话已关闭"})
+	}
+	for _, id := range park.frontend {
+		app.frontend.deliver(thread, id, frontendResult{err: "会话已关闭"})
+	}
+}
+
+// closeAll 停止全部停车计时器并解除等待中的运行（App.Close 调用）。
+func (p *aguiParks) closeAll(app *App) {
+	p.mu.Lock()
+	parks := p.parks
+	p.parks = nil
+	p.mu.Unlock()
+	for thread, park := range parks {
+		if park == nil {
+			continue
+		}
+		if park.timer != nil {
+			park.timer.Stop()
+		}
+		for id, kind := range park.interrupts {
+			app.resolveInterrupt(thread, id, kind, aguiAnswer{reason: "应用已关闭"})
+		}
+		for _, id := range park.frontend {
+			app.frontend.deliver(thread, id, frontendResult{err: "应用已关闭"})
+		}
+	}
 }
 
 // expire 在停车超时后拒绝它的全部中断（停车已被 resume 取走时什么也不做）。
@@ -123,7 +167,10 @@ func (p *aguiParks) expire(app *App, thread string, park *aguiPark) {
 }
 
 func (a *App) aguiParkTimeout() time.Duration {
-	if t := a.config.agui.ParkTimeout; t > 0 {
+	a.mu.RLock()
+	t := a.config.agui.ParkTimeout
+	a.mu.RUnlock()
+	if t > 0 {
 		return t
 	}
 	return defaultParkTimeout
@@ -213,7 +260,7 @@ func serveAGUI(app *App, w http.ResponseWriter, r *http.Request) {
 		out.write(agui.Event{Type: agui.TypeRunError, Code: code, Message: msg})
 	}
 
-	mgr := app.config.sessionManager
+	mgr := app.Sessions()
 	if len(in.Resume) > 0 || app.aguiParks.has(in.ThreadID) {
 		app.continueAGUI(r.Context(), out, in, mgr, runError)
 		return
@@ -238,8 +285,8 @@ func serveAGUI(app *App, w http.ResponseWriter, r *http.Request) {
 	defer watcher.Close()
 	runCtx, cancelRun := context.WithCancelCause(context.WithoutCancel(r.Context()))
 	unregister := func() {}
-	if app.interruptHandler != nil {
-		unregister = app.interruptHandler.RegisterCause(in.ThreadID, cancelRun)
+	if ih := app.getInterruptHandler(); ih != nil {
+		unregister = ih.RegisterCause(in.ThreadID, cancelRun)
 	}
 	runCtx = withRunTools(withInputUID(withRunID(runCtx, kernelRunID), inputUID), frontTools)
 	var events <-chan Event
@@ -440,7 +487,7 @@ func interruptKind(reason string) string {
 // pendingInterrupts 把会话当前等待作答的审批与提问转为 AG-UI 中断。
 func (a *App) pendingInterrupts(sessionID string) []agui.Interrupt {
 	var out []agui.Interrupt
-	if ph, ok := a.config.approver.(*PermissionHandler); ok {
+	if ph, ok := a.getApprover().(*PermissionHandler); ok {
 		for _, req := range ph.PendingBySession(sessionID) {
 			out = append(out, agui.Interrupt{
 				ID:         req.RequestID,
@@ -461,7 +508,7 @@ func (a *App) pendingInterrupts(sessionID string) []agui.Interrupt {
 			})
 		}
 	}
-	if h := a.askUserHandler; h != nil {
+	if h := a.getAskUserHandler(); h != nil {
 		for _, req := range h.pendingAllBySession(sessionID) {
 			in := agui.Interrupt{
 				ID:         req.RequestID,
@@ -533,7 +580,7 @@ func parseResume(kind string, entry agui.ResumeEntry) aguiAnswer {
 // resolveInterrupt 把作答交给阻塞中的审批点或提问。
 func (a *App) resolveInterrupt(sessionID, id, kind string, ans aguiAnswer) {
 	if kind == "ask" {
-		if h := a.askUserHandler; h != nil {
+		if h := a.getAskUserHandler(); h != nil {
 			for _, req := range h.pendingAllBySession(sessionID) {
 				if req.RequestID == id {
 					h.Resolve(id, ans.answer)
@@ -542,7 +589,7 @@ func (a *App) resolveInterrupt(sessionID, id, kind string, ans aguiAnswer) {
 		}
 		return
 	}
-	if ph, ok := a.config.approver.(*PermissionHandler); ok {
+	if ph, ok := a.getApprover().(*PermissionHandler); ok {
 		if ans.allow && len(ans.edited) > 0 {
 			ph.ResolveWithInput(sessionID, id, ans.edited)
 			return
@@ -661,16 +708,37 @@ func aguiMessages(transcript []message.Message) []agui.Message {
 			}
 			out = append(out, am)
 		case message.RoleUser:
-			if len(m.Content) == 1 && m.Content[0].Type == "tool_result" {
-				b := m.Content[0]
-				tm := agui.Message{ID: id, Role: "tool", Content: b.Text, ToolCallID: b.ForToolUseID}
-				if b.IsError {
-					tm.Error = b.Text
+			// 并行工具调用的结果可能被合并在同一条 RoleUser 消息的多个 tool_result 块中，
+			// 需要逐块展开为独立的 AG-UI tool 消息；同时保留同条消息里的普通文本。
+			var hasToolResult bool
+			var textParts []string
+			for bi, b := range m.Content {
+				switch b.Type {
+				case "tool_result":
+					hasToolResult = true
+					tid := id
+					if len(m.Content) > 1 {
+						if b.ForToolUseID != "" {
+							tid = id + "-" + b.ForToolUseID
+						} else {
+							tid = fmt.Sprintf("%s-%d", id, bi)
+						}
+					}
+					tm := agui.Message{ID: tid, Role: "tool", Content: b.Text, ToolCallID: b.ForToolUseID}
+					if b.IsError {
+						tm.Error = b.Text
+					}
+					out = append(out, tm)
+				case "text":
+					if b.Text != "" {
+						textParts = append(textParts, b.Text)
+					}
 				}
-				out = append(out, tm)
+			}
+			if hasToolResult && len(textParts) == 0 {
 				continue
 			}
-			text := message.ExtractText(m)
+			text := strings.Join(textParts, "\n")
 			if text == "" {
 				continue
 			}
@@ -944,14 +1012,15 @@ func (m *aguiMapper) mapSubagentProgress(ev Event) []agui.Event {
 
 // serveAGUICapabilities 是 GET /agui/capabilities。
 func serveAGUICapabilities(app *App, w http.ResponseWriter) {
-	_, hitl := app.config.approver.(*PermissionHandler)
+	_, hitl := app.getApprover().(*PermissionHandler)
+	hasAsk := app.getAskUserHandler() != nil
 	caps := agui.AgentCapabilities{
 		Identity:       &agui.IdentityCapabilities{Name: "goagent", Type: "goagent", Version: clientVersionString},
 		Transport:      &agui.TransportCapabilities{Streaming: true, Resumable: false},
 		Tools:          &agui.ToolsCapabilities{Supported: true, ParallelCalls: true, ClientProvided: true},
 		MultiAgent:     &agui.MultiAgentCapabilities{Supported: true, Delegation: true, Handoffs: false},
 		Reasoning:      &agui.ReasoningCapabilities{Supported: true, Streaming: true, Encrypted: false},
-		HumanInTheLoop: &agui.HumanInTheLoopCapabilities{Supported: hitl || app.askUserHandler != nil, Approvals: hitl, Interrupts: true, ApproveWithEdits: hitl},
+		HumanInTheLoop: &agui.HumanInTheLoopCapabilities{Supported: hitl || hasAsk, Approvals: hitl, Interrupts: true, ApproveWithEdits: hitl},
 		Custom:         map[string]any{"goagent.customEvents": app.RegisteredEvents(), "goagent.v1Protocol": true},
 	}
 	w.Header().Set("Content-Type", "application/json")

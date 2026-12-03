@@ -7,6 +7,8 @@ import (
 	"reflect"
 
 	"github.com/Dream355873200/GoAgent/executor"
+	"github.com/Dream355873200/GoAgent/internal/loop"
+	"github.com/Dream355873200/GoAgent/permission"
 	"github.com/Dream355873200/GoAgent/schema"
 )
 
@@ -125,10 +127,6 @@ type ToolDef struct {
 	// 超过此限制的结果会被截断。0 表示使用全局默认值。
 	MaxResultSizeChars int
 
-	// Aliases 是此工具的别名列表。
-	// LLM 可以用任一名称调用此工具。
-	Aliases []string
-
 	// SessionDescription 按会话动态生成描述（可空）：非空返回值覆盖该会话
 	// run 看到的 Description。用于描述内嵌会话相关清单的工具（如各会话
 	// 可用技能不同）——工具注册表仍是进程级一份，描述随会话变化。
@@ -138,6 +136,27 @@ type ToolDef struct {
 	// 模式只自动放行只读工具和编辑类工具；shell、代码执行、网络等工具在
 	// 该模式下仍需确认。内置的 Write/Edit/NotebookEdit 已标记。
 	FileEdit bool
+}
+
+// toLoopEntry 将公开 ToolDef 统一转换为 internal/loop.ToolEntry，确保主循环、
+// pipeline 节点与团队成员共享同一份副作用分级、截断上限与中断行为语义。
+func toLoopEntry(name string, def ToolDef, inputSchema any) loop.ToolEntry {
+	if inputSchema == nil {
+		inputSchema = inputSchemaOf(def)
+	}
+	return loop.ToolEntry{
+		Name:               name,
+		Description:        def.Description,
+		InputSchema:        inputSchema,
+		Permission:         permission.Level(def.Permission),
+		Concurrent:         def.Concurrent,
+		Class:              def.Effect,
+		MaxResultSizeChars: def.MaxResultSizeChars,
+		InterruptBehavior:  def.InterruptMode,
+		ExecuteFn: func(ctx context.Context, input json.RawMessage) (string, error) {
+			return def.call(ctx, input)
+		},
+	}
 }
 
 // inputSchemaOf 工具入参 JSON Schema：显式 Schema 优先，其次反射 Input，

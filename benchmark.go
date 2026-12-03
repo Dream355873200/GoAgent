@@ -236,10 +236,12 @@ func (t *AgentTarget) Run(ctx context.Context, c Case) (TargetOutput, error) {
 	start := time.Now()
 	var out TargetOutput
 	var b strings.Builder
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 	// RunWithHistory（空历史）而非 Run：Run 传 sess=nil → sessionID 空
 	// → WithSessionWorkDir 静默失效（工具的相对路径解析退回进程 cwd）。
 	// ephemeral 会话让每 trial 的 workDir 解析正常激活。
-	for ev := range app.RunWithHistory(ctx, nil, c.Input) {
+	for ev := range app.RunWithHistory(runCtx, nil, c.Input) {
 		switch ev.Type {
 		case EventTextDelta:
 			b.WriteString(ev.Text)
@@ -255,8 +257,9 @@ func (t *AgentTarget) Run(ctx context.Context, c Case) (TargetOutput, error) {
 		case EventTurnComplete:
 			out.Turns++
 		case EventError:
-			// infra 语义：provider/装配/引擎错误。注意事件流不会就此
-			// 停止，但 benchmark 不需要残缺产出——直接返回。
+			// infra 语义：provider/装配/引擎错误。提前退出时取消 runCtx，
+			// 避免上游生产协程阻塞泄漏。
+			cancelRun()
 			return out, fmt.Errorf("agent run 出错: %w", ev.Error)
 		}
 	}

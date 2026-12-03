@@ -113,6 +113,9 @@ func strListValue(a Assert) ([]string, error) {
 	case string:
 		return []string{v}, nil
 	case []any:
+		if len(v) == 0 {
+			return nil, fmt.Errorf("Value 数组不能为空")
+		}
 		out := make([]string, 0, len(v))
 		for i, item := range v {
 			s, ok := item.(string)
@@ -261,19 +264,13 @@ func assertToolUsed(_ context.Context, _ Case, out TargetOutput, a Assert) (Verd
 	if err != nil {
 		return Verdict{}, err
 	}
-	var patterns []*regexp.Regexp
-	for _, w := range want {
-		if strings.HasSuffix(w, "*") {
-			re, err := regexp.Compile("^" + regexp.QuoteMeta(strings.TrimSuffix(w, "*")) + ".*$")
-			if err != nil {
-				return Verdict{}, fmt.Errorf("通配模式 %q 编译失败: %w", w, err)
-			}
-			patterns = append(patterns, re)
-		}
-	}
 	missing := make([]string, 0, len(want))
 	for _, w := range want {
-		if !toolCalled(out.ToolCalls, w, patterns) {
+		matched, err := toolCalled(out.ToolCalls, w)
+		if err != nil {
+			return Verdict{}, err
+		}
+		if !matched {
 			missing = append(missing, w)
 		}
 	}
@@ -284,20 +281,27 @@ func assertToolUsed(_ context.Context, _ Case, out TargetOutput, a Assert) (Verd
 	return applyNegate(passVerdict(1, fmt.Sprintf("调用了全部期望工具 %q", want)), a.Negate), nil
 }
 
-func toolCalled(calls []ToolCall, name string, patterns []*regexp.Regexp) bool {
-	for _, c := range calls {
-		if c.Name == name {
-			return true
+// toolCalled 按单个期望项匹配（精确名或仅针对该项自身的通配后缀 *），
+// 避免某个通配项误把其他精确项也判成已调用。
+func toolCalled(calls []ToolCall, want string) (bool, error) {
+	if strings.HasSuffix(want, "*") {
+		re, err := regexp.Compile("^" + regexp.QuoteMeta(strings.TrimSuffix(want, "*")) + ".*$")
+		if err != nil {
+			return false, fmt.Errorf("通配模式 %q 编译失败: %w", want, err)
 		}
-	}
-	for _, re := range patterns {
 		for _, c := range calls {
 			if re.MatchString(c.Name) {
-				return true
+				return true, nil
 			}
 		}
+		return false, nil
 	}
-	return false
+	for _, c := range calls {
+		if c.Name == want {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // tool-sequence：工具调用序列与 Value（字符串数组）完全一致

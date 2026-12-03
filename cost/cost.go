@@ -27,9 +27,22 @@ type ModelPricing struct {
 	CacheWritePerMillion float64
 }
 
-// 内置 Anthropic 模型定价（2025 年价格）。
+// 内置主流模型定价表（USD / 百万 token，可通过 Tracker.SetPricing 覆盖或扩展）。
 var defaultPricing = map[string]ModelPricing{
+	// Anthropic Claude 4.x / 3.5
 	"claude-opus-4-6": {
+		InputPerMillion:      5.0,
+		OutputPerMillion:     25.0,
+		CacheReadPerMillion:  0.5,
+		CacheWritePerMillion: 6.25,
+	},
+	"claude-opus-4-5": {
+		InputPerMillion:      5.0,
+		OutputPerMillion:     25.0,
+		CacheReadPerMillion:  0.5,
+		CacheWritePerMillion: 6.25,
+	},
+	"claude-opus-4-1": {
 		InputPerMillion:      15.0,
 		OutputPerMillion:     75.0,
 		CacheReadPerMillion:  1.5,
@@ -41,20 +54,106 @@ var defaultPricing = map[string]ModelPricing{
 		CacheReadPerMillion:  0.3,
 		CacheWritePerMillion: 3.75,
 	},
+	"claude-sonnet-4-5": {
+		InputPerMillion:      3.0,
+		OutputPerMillion:     15.0,
+		CacheReadPerMillion:  0.3,
+		CacheWritePerMillion: 3.75,
+	},
 	"claude-haiku-4-5": {
+		InputPerMillion:      1.0,
+		OutputPerMillion:     5.0,
+		CacheReadPerMillion:  0.1,
+		CacheWritePerMillion: 1.25,
+	},
+	"claude-3-5-sonnet": {
+		InputPerMillion:      3.0,
+		OutputPerMillion:     15.0,
+		CacheReadPerMillion:  0.3,
+		CacheWritePerMillion: 3.75,
+	},
+	"claude-3-5-haiku": {
 		InputPerMillion:      0.8,
 		OutputPerMillion:     4.0,
 		CacheReadPerMillion:  0.08,
 		CacheWritePerMillion: 1.0,
 	},
-	// 兼容旧版模型 ID。
-	"claude-3-5-sonnet-20241022": {
-		InputPerMillion:  3.0,
-		OutputPerMillion: 15.0,
+
+	// OpenAI GPT / o-series
+	"gpt-5": {
+		InputPerMillion:     1.25,
+		OutputPerMillion:    10.0,
+		CacheReadPerMillion: 0.125,
 	},
-	"claude-3-5-haiku-20241022": {
-		InputPerMillion:  0.8,
-		OutputPerMillion: 4.0,
+	"gpt-5-mini": {
+		InputPerMillion:     0.25,
+		OutputPerMillion:    2.0,
+		CacheReadPerMillion: 0.025,
+	},
+	"gpt-4.1": {
+		InputPerMillion:     2.0,
+		OutputPerMillion:    8.0,
+		CacheReadPerMillion: 0.5,
+	},
+	"gpt-4.1-mini": {
+		InputPerMillion:     0.4,
+		OutputPerMillion:    1.6,
+		CacheReadPerMillion: 0.1,
+	},
+	"gpt-4o": {
+		InputPerMillion:     2.5,
+		OutputPerMillion:    10.0,
+		CacheReadPerMillion: 1.25,
+	},
+	"gpt-4o-mini": {
+		InputPerMillion:     0.15,
+		OutputPerMillion:    0.6,
+		CacheReadPerMillion: 0.075,
+	},
+	"o3": {
+		InputPerMillion:     2.0,
+		OutputPerMillion:    8.0,
+		CacheReadPerMillion: 0.5,
+	},
+	"o4-mini": {
+		InputPerMillion:     1.1,
+		OutputPerMillion:    4.4,
+		CacheReadPerMillion: 0.275,
+	},
+
+	// Google Gemini
+	"gemini-2.5-pro": {
+		InputPerMillion:     1.25,
+		OutputPerMillion:    10.0,
+		CacheReadPerMillion: 0.3125,
+	},
+	"gemini-2.5-flash": {
+		InputPerMillion:     0.3,
+		OutputPerMillion:    2.5,
+		CacheReadPerMillion: 0.075,
+	},
+
+	// DeepSeek
+	"deepseek-chat": {
+		InputPerMillion:     0.28,
+		OutputPerMillion:    0.42,
+		CacheReadPerMillion: 0.028,
+	},
+	"deepseek-reasoner": {
+		InputPerMillion:     0.28,
+		OutputPerMillion:    0.42,
+		CacheReadPerMillion: 0.028,
+	},
+
+	// Qwen / GLM 常见主力模型
+	"qwen3-coder-plus": {
+		InputPerMillion:  1.0,
+		OutputPerMillion: 5.0,
+	},
+	"glm-4.5": {
+		InputPerMillion:     0.6,
+		OutputPerMillion:    2.2,
+		CacheReadPerMillion: 0.11,
 	},
 }
 
@@ -232,21 +331,50 @@ func lookupPricing(table map[string]ModelPricing, model string) (ModelPricing, b
 	return ModelPricing{}, false
 }
 
-// normalizeModelID 去掉云厂商与版本后缀：Bedrock 的 "-v1"、"-v1:0"，
-// 以及 "-20251001" 这类日期后缀。
+// normalizeModelID 去掉云厂商前缀与版本/日期后缀：
+//   - OpenRouter / 网关前缀："anthropic/claude-sonnet-4-6" → "claude-sonnet-4-6"
+//   - AWS Bedrock 区域/厂商前缀与后缀："us.anthropic.claude-sonnet-4-6-v1:0" → "claude-sonnet-4-6"
+//   - Google Vertex AI 日期后缀："claude-sonnet-4-6@20250929" → "claude-sonnet-4-6"
+//   - 直连日期后缀："claude-3-5-sonnet-20241022" → "claude-3-5-sonnet"
 func normalizeModelID(model string) string {
-	m := model
+	m := strings.ToLower(strings.TrimSpace(model))
+	// OpenRouter / 路由前缀（如 "openai/gpt-4o"）
+	if i := strings.LastIndex(m, "/"); i >= 0 {
+		m = m[i+1:]
+	}
+	// Bedrock 前缀（如 "us.anthropic.claude-..." / "anthropic.claude-..."）
+	for _, prefix := range []string{"us.anthropic.", "eu.anthropic.", "ap.anthropic.", "global.anthropic.", "anthropic."} {
+		if strings.HasPrefix(m, prefix) {
+			m = strings.TrimPrefix(m, prefix)
+			break
+		}
+	}
+	// Vertex "@YYYYMMDD" 后缀
+	if i := strings.Index(m, "@"); i > 0 {
+		m = m[:i]
+	}
+	// Bedrock ":0" 后缀
 	if i := strings.LastIndex(m, ":"); i > 0 {
 		m = m[:i]
 	}
 	m = strings.TrimSuffix(m, "-v1")
 	m = strings.TrimSuffix(m, "-v2")
-	if i := strings.LastIndex(m, "-"); i > 0 {
-		if tail := m[i+1:]; len(tail) == 8 && strings.Trim(tail, "0123456789") == "" {
+	// 日期后缀："-20251001" 或 "-2025-04-14"
+	if len(m) > 11 && m[len(m)-11] == '-' && m[len(m)-6] == '-' && m[len(m)-3] == '-' {
+		y, mo, d := m[len(m)-10:len(m)-6], m[len(m)-5:len(m)-3], m[len(m)-2:]
+		if isDigits(y) && isDigits(mo) && isDigits(d) {
+			m = m[:len(m)-11]
+		}
+	} else if i := strings.LastIndex(m, "-"); i > 0 {
+		if tail := m[i+1:]; len(tail) == 8 && isDigits(tail) {
 			m = m[:i]
 		}
 	}
 	return m
+}
+
+func isDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
 func safePercent(part, total float64) float64 {

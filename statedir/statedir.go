@@ -25,23 +25,42 @@ func Name() string {
 	return Default
 }
 
-// Set 设置状态目录名，在整个进程内生效：内置工具、skill 发现等子系统不经过
-// App 的配置，统一从这里取。name 必须是单个路径段（不含路径分隔符，不是
-// "." 或 ".."）；空字符串恢复默认值。
-func Set(name string) error {
+// Validate 校验状态目录名是否为合法的单个路径段（不含路径分隔符，不是 "." 或 ".."）。
+// 空字符串合法，表示使用默认值。
+func Validate(name string) error {
 	if name == "" {
-		current.Store(nil)
 		return nil
 	}
 	if name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") || filepath.IsAbs(name) || filepath.VolumeName(name) != "" {
 		return fmt.Errorf("statedir: %q 不是合法的目录名（必须是单个路径段）", name)
 	}
+	return nil
+}
+
+// Set 设置进程级默认状态目录名（空字符串恢复默认值）。
+// 单个 App 推荐用 goagent.WithStateDir 进行实例级隔离，避免多 App 互相覆盖。
+func Set(name string) error {
+	if err := Validate(name); err != nil {
+		return err
+	}
+	if name == "" {
+		current.Store(nil)
+		return nil
+	}
 	current.Store(&name)
 	return nil
 }
 
-// Join 返回 root 下状态目录中的路径，即 filepath.Join(root, Name(), elem...)。
+// Join 返回 root 下当前默认状态目录中的路径，即 filepath.Join(root, Name(), elem...)。
 // root 为空时相对于进程当前目录。
 func Join(root string, elem ...string) string {
-	return filepath.Join(append([]string{root, Name()}, elem...)...)
+	return JoinNamed("", root, elem...)
+}
+
+// JoinNamed 返回 root 下指定状态目录名 dirName 中的路径；dirName 为空时回退 Name()。
+func JoinNamed(dirName, root string, elem ...string) string {
+	if dirName == "" {
+		dirName = Name()
+	}
+	return filepath.Join(append([]string{root, dirName}, elem...)...)
 }

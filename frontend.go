@@ -34,12 +34,21 @@ type FrontendToolDecl struct {
 
 // frontendToolWaitTimeout 是前端工具等待结果的上限：前端一直不回结果时
 // 工具按失败收尾，不无限占用会话。
-const frontendToolWaitTimeout = 30 * time.Minute
+const (
+	frontendToolWaitTimeout = 30 * time.Minute
+	earlyFrontendTTL        = 5 * time.Minute
+	maxEarlyFrontendResults = 256
+)
 
 // frontendResult 是前端返回的工具结果（err 非空表示失败）。
 type frontendResult struct {
 	content string
 	err     string
+}
+
+type earlyFrontendEntry struct {
+	result frontendResult
+	at     time.Time
 }
 
 // frontendWait 一次等待中的调用。
@@ -53,21 +62,21 @@ type frontendWait struct {
 type frontendCalls struct {
 	mu      sync.Mutex
 	waiting map[string]*frontendWait // thread|toolCallId
-	early   map[string]frontendResult
+	early   map[string]earlyFrontendEntry
 }
 
-func (f *frontendCalls) wait(ctx context.Context, thread, id string) (frontendResult, error) {
+func (f *frontendCalls) wait(ctx context.Context, thread, id, name string) (frontendResult, error) {
 	key := thread + "|" + id
 	f.mu.Lock()
-	if r, ok := f.early[key]; ok {
+	if e, ok := f.early[key]; ok {
 		delete(f.early, key)
 		f.mu.Unlock()
-		return r, nil
+		return e.result, nil
 	}
 	if f.waiting == nil {
 		f.waiting = map[string]*frontendWait{}
 	}
-	w := &frontendWait{ch: make(chan frontendResult, 1)}
+	w := &frontendWait{ch: make(chan frontendResult, 1), name: name}
 	f.waiting[key] = w
 	f.mu.Unlock()
 	defer func() {
@@ -85,7 +94,7 @@ func (f *frontendCalls) wait(ctx context.Context, thread, id string) (frontendRe
 	}
 }
 
-// deliver 交付一个前端工具结果（调用还没开始等待时先存下）。
+// deliver 交付一个前端工具结果（调用还没开始等待时先存下，带 TTL 与容量上限防无界增长）。
 func (f *frontendCalls) deliver(thread, id string, r frontendResult) {
 	key := thread + "|" + id
 	f.mu.Lock()
@@ -95,19 +104,58 @@ func (f *frontendCalls) deliver(thread, id string, r frontendResult) {
 		w.ch <- r
 		return
 	}
+	now := time.Now()
 	if f.early == nil {
-		f.early = map[string]frontendResult{}
+		f.early = map[string]earlyFrontendEntry{}
+	} else {
+		f.sweepEarlyLocked(now)
 	}
-	f.early[key] = r
+	if len(f.early) >= maxEarlyFrontendResults {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, e := range f.early {
+			if oldestKey == "" || e.at.Before(oldestAt) {
+				oldestKey, oldestAt = k, e.at
+			}
+		}
+		if oldestKey != "" {
+			delete(f.early, oldestKey)
+		}
+	}
+	f.early[key] = earlyFrontendEntry{result: r, at: now}
+}
+
+func (f *frontendCalls) sweepEarlyLocked(now time.Time) {
+	for k, e := range f.early {
+		if now.Sub(e.at) >= earlyFrontendTTL {
+			delete(f.early, k)
+		}
+	}
 }
 
 // forget 丢弃会话里没有被取走的结果（内核运行结束或会话关闭时）。
 func (f *frontendCalls) forget(thread string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	prefix := thread + "|"
 	for key := range f.early {
-		if strings.HasPrefix(key, thread+"|") {
+		if strings.HasPrefix(key, prefix) {
 			delete(f.early, key)
+		}
+	}
+}
+
+// closeAll 唤醒所有等待中的前端工具调用并清空缓存（App.Close 调用）。
+func (f *frontendCalls) closeAll() {
+	f.mu.Lock()
+	waiting := f.waiting
+	f.waiting = nil
+	f.early = nil
+	f.mu.Unlock()
+	for _, w := range waiting {
+		select {
+		case w.ch <- frontendResult{err: "应用已关闭"}:
+		default:
 		}
 	}
 }
@@ -183,9 +231,9 @@ func (a *App) frontendTools(thread string, decls []FrontendToolDecl, onCall func
 				if onCall != nil {
 					onCall(ctx, id, name)
 				}
-				waitCtx, cancel := context.WithTimeout(ctx, frontendToolWaitTimeout)
-				defer cancel()
-				r, err := a.frontend.wait(waitCtx, thread, id)
+					waitCtx, cancel := context.WithTimeout(ctx, frontendToolWaitTimeout)
+					defer cancel()
+					r, err := a.frontend.wait(waitCtx, thread, id, name)
 				if err != nil {
 					return "", fmt.Errorf("前端工具 %s 没有返回结果: %w", name, err)
 				}

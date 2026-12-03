@@ -152,6 +152,47 @@ func (am *AutoMemory) saveLocked(name, content string) error {
 	return os.WriteFile(path, []byte(content), 0644)
 }
 
+// LoadMainRaw 读取 MEMORY.md 的完整原始内容（不截断、不附加截断标记），供写回前
+// 合并使用。文件不存在或未配置目录时返回空串。
+func (am *AutoMemory) LoadMainRaw() (string, error) {
+	am.mu.RLock()
+	defer am.mu.RUnlock()
+	return am.loadMainRawLocked()
+}
+
+func (am *AutoMemory) loadMainRawLocked() (string, error) {
+	if am.dir == "" {
+		return "", nil
+	}
+	data, err := os.ReadFile(filepath.Join(am.dir, mainName+".md"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return string(data), nil
+}
+
+// UpdateMain 在写锁下原子读取完整 MEMORY.md（不截断）并交由 fn 生成新内容；
+// fn 返回 changed=true 时才写回磁盘，防止截断写回丢数据及并发更新互相覆盖。
+func (am *AutoMemory) UpdateMain(fn func(current string) (next string, changed bool)) error {
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	if am.dir == "" {
+		return nil
+	}
+	current, err := am.loadMainRawLocked()
+	if err != nil {
+		return err
+	}
+	next, changed := fn(current)
+	if !changed {
+		return nil
+	}
+	return am.saveLocked(mainName, next)
+}
+
 // SaveMain 保存 MEMORY.md 主文件。
 func (am *AutoMemory) SaveMain(content string) error {
 	am.mu.Lock()

@@ -2,9 +2,13 @@
 package builtin
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"image"
+	"image/gif"
+	"image/jpeg"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -19,30 +23,34 @@ type ImageInput struct {
 }
 
 // ImageTool 返回图片读取工具定义。
-// 支持 PNG、JPEG、GIF、BMP 等常见格式。
+// 支持 PNG、JPEG、GIF 等常见格式。
 func ImageTool() goagent.ToolDef {
 	return goagent.ToolDef{
 		Description: "读取图片文件并返回其视觉描述（颜色、尺寸、大致内容）。主要用于分析图片。",
 		Input:       ImageInput{},
 		Permission:  goagent.ReadOnly,
-		Concurrent:  true,
+		Effect:      goagent.EffectReadOnly,
 		Execute: func(ctx goagent.Context, in ImageInput) (string, error) {
-			return executeImage(in)
+			return executeImage(ctx, in)
 		},
 	}
 }
 
-func executeImage(in ImageInput) (string, error) {
+func executeImage(ctx context.Context, in ImageInput) (string, error) {
 	if in.Path == "" {
 		return "", fmt.Errorf("path 不能为空")
 	}
+	path, err := resolvePathChecked(ctx, in.Path, goagent.OpRead)
+	if err != nil {
+		return "", err
+	}
 
-	data, err := os.ReadFile(in.Path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("读取文件失败: %w", err)
 	}
 
-	ext := strings.ToLower(filepath.Ext(in.Path))
+	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".png":
 		return describePNG(data)
@@ -51,22 +59,19 @@ func executeImage(in ImageInput) (string, error) {
 	case ".gif":
 		return describeGIF(data)
 	default:
-		// 尝试作为 PNG 解析
 		return describeGeneric(data)
 	}
 }
 
 // describePNG 解析并描述 PNG 图片。
 func describePNG(data []byte) (string, error) {
-	img, err := png.Decode(strings.NewReader(string(data)))
+	img, err := png.Decode(bytes.NewReader(data))
 	if err != nil {
 		// 尝试 base64 方式
 		if len(data) > 22 && string(data[:22]) == "data:image/png;base64," {
-			b64Data := data[22:]
-			raw, err := base64.StdEncoding.DecodeString(string(b64Data))
-			if err == nil {
-				img, err = png.Decode(strings.NewReader(string(raw)))
-				if err == nil {
+			raw, decErr := base64.StdEncoding.DecodeString(string(data[22:]))
+			if decErr == nil {
+				if img, err = png.Decode(bytes.NewReader(raw)); err == nil {
 					return summarizeImage(img), nil
 				}
 			}
@@ -78,19 +83,20 @@ func describePNG(data []byte) (string, error) {
 
 // describeJPEG 解析并描述 JPEG 图片。
 func describeJPEG(data []byte) (string, error) {
-	// JPEG 解码需要完整的图片数据
-	// 简化实现：只返回文件信息
-	info, err := os.Stat("placeholder")
+	img, err := jpeg.Decode(bytes.NewReader(data))
 	if err != nil {
-		return fmt.Sprintf("[JPEG 图片: %d 字节, 无法解析]", len(data)), nil
+		return fmt.Sprintf("[JPEG 图片: %d 字节, 无法解析: %v]", len(data), err), nil
 	}
-	_ = info
-	return fmt.Sprintf("[JPEG 图片: %d 字节]", len(data)), nil
+	return summarizeImage(img), nil
 }
 
 // describeGIF 解析并描述 GIF 图片。
 func describeGIF(data []byte) (string, error) {
-	return fmt.Sprintf("[GIF 图片: %d 字节]", len(data)), nil
+	img, err := gif.Decode(bytes.NewReader(data))
+	if err != nil {
+		return fmt.Sprintf("[GIF 图片: %d 字节, 无法解析: %v]", len(data), err), nil
+	}
+	return summarizeImage(img), nil
 }
 
 // describeGeneric 通用图片描述。

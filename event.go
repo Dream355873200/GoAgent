@@ -55,12 +55,10 @@ const (
 	// 前端收到此事件后，应显示问题并通过 /askuser 端点响应。
 	EventAskUser
 
-	// EventPlanConfirm — 请求用户确认计划。
-	// 前端收到此事件后，应显示计划内容并通过 /plan/confirm 端点响应。
+	// EventPlanConfirm — 保留未用（占位维持枚举值向后兼容）。
 	EventPlanConfirm
 
-	// EventInterrupt — 请求中断当前执行。
-	// 前端收到此事件后，可以选择继续或取消。
+	// EventInterrupt — 保留未用（占位维持枚举值向后兼容）。
 	EventInterrupt
 
 	// EventInterrupted — 用户主动终止了当前执行（POST /interrupt 等）。
@@ -141,11 +139,6 @@ type Event struct {
 	// （IsMeta），展示时与其他元消息一样过滤。仅在 EventDone 事件中设置，
 	// 其他事件为 nil。
 	Messages []message.Message
-
-	// Approve/Deny are set for EventNeedApproval in SDK mode.
-	// Call Approve() to allow the tool to run, Deny(reason) to reject.
-	Approve func()
-	Deny    func(reason string)
 
 	// SubAgent 字段 — 用于 EventSubAgentProgress。
 	// AgentID 是子 agent 的唯一标识（对应 ToolUseID）。

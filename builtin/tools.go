@@ -502,10 +502,13 @@ func executeGlob(ctx goagent.Context, in GlobInput) (string, error) {
 		return "", err
 	}
 
-	// 处理 ** 递归模式。
+	// 校验模式本身不会借 ".." 或绝对路径越出搜索根 / 沙箱。
 	pattern := in.Pattern
+	if filepath.IsAbs(pattern) || strings.HasPrefix(pattern, "..") || strings.Contains(filepath.ToSlash(pattern), "/../") || strings.HasSuffix(filepath.ToSlash(pattern), "/..") {
+		return "", fmt.Errorf("pattern %q 不能包含绝对路径或父目录穿越（..）", pattern)
+	}
 	if strings.Contains(pattern, "**") {
-		return executeGlobRecursive(root, pattern)
+		return executeGlobRecursive(ctx, root, pattern)
 	}
 
 	// 简单 glob。
@@ -514,12 +517,27 @@ func executeGlob(ctx goagent.Context, in GlobInput) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("glob 模式错误: %w", err)
 	}
+	matches = filterSandboxMatches(ctx, matches)
 
 	return formatGlobResults(matches, root)
 }
 
+func filterSandboxMatches(ctx context.Context, matches []string) []string {
+	sb := sandboxOf(ctx)
+	if sb == nil {
+		return matches
+	}
+	kept := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if _, err := sb.ResolvePath(m, goagent.OpRead); err == nil {
+			kept = append(kept, m)
+		}
+	}
+	return kept
+}
+
 // executeGlobRecursive 处理含 ** 的递归 glob。
-func executeGlobRecursive(root, pattern string) (string, error) {
+func executeGlobRecursive(ctx context.Context, root, pattern string) (string, error) {
 	// 将 **/*.ext 拆分为 目录遍历 + 文件匹配。
 	// 简化实现：遍历所有文件，用 filepath.Match 过滤。
 	parts := strings.SplitN(pattern, "**", 2)
@@ -533,6 +551,13 @@ func executeGlobRecursive(root, pattern string) (string, error) {
 	searchRoot := filepath.Join(root, prefix)
 	if prefix == "" {
 		searchRoot = root
+	}
+	if sb := sandboxOf(ctx); sb != nil {
+		checked, err := sb.ResolvePath(searchRoot, goagent.OpRead)
+		if err != nil {
+			return "", err
+		}
+		searchRoot = checked
 	}
 
 	var matches []string
@@ -683,6 +708,7 @@ func buildGrepArgs(in GrepInput, searchPath string) []string {
 	args = append(args, "--exclude-dir=.git", "--exclude-dir=node_modules",
 		"--exclude-dir=__pycache__", "--exclude-dir=vendor", "--exclude-dir=.claude")
 
-	args = append(args, in.Pattern, searchPath)
+	// 加 "--" 结束选项解析，防止以 "-" 开头的 pattern 被 grep 误当成命令行选项（选项注入）。
+	args = append(args, "--", in.Pattern, searchPath)
 	return args
 }

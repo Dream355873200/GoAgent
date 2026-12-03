@@ -12,7 +12,6 @@ import (
 
 	"github.com/Dream355873200/GoAgent/internal/loop"
 	"github.com/Dream355873200/GoAgent/internal/safename"
-	"github.com/Dream355873200/GoAgent/statedir"
 )
 
 // ---------------------------------------------------------------------------
@@ -246,16 +245,23 @@ func (a *App) BuildDynPipeline(spec *DynPipelineSpec) (PipelineConfig, error) {
 				"你都必须至少推送一条——确实没有产出的，也要推送一条简要说明，" +
 				"否则该下游会空等。全部推完后结束。下游清单: " + strings.Join(n.Injects, " / ") + "。"
 			node.Agent.Instruction = instruction
-			for _, dn := range n.Injects {
-				for k := range cfg.Nodes {
-					if cfg.Nodes[k].Name == dn && cfg.Nodes[k].Agent != nil {
-						cfg.Nodes[k].Agent.Instruction += "\n\n[输入格式约定] 上游 " + n.Name +
-							" 的产出格式为 " + n.Output + "，按该约定消费。"
-					}
-				}
-			}
 		}
 		cfg.Nodes = append(cfg.Nodes, node)
+	}
+
+	// 二次扫描补齐所有下游节点的 [输入格式约定]：无论下游在 spec.Nodes 中声明在
+	// 上游之前还是之后，都能拿到上游的产出格式说明。
+	nodeIdx := make(map[string]int, len(cfg.Nodes))
+	for i := range cfg.Nodes {
+		nodeIdx[cfg.Nodes[i].Name] = i
+	}
+	for _, n := range spec.Nodes {
+		for _, dn := range n.Injects {
+			if k, ok := nodeIdx[dn]; ok && cfg.Nodes[k].Agent != nil {
+				cfg.Nodes[k].Agent.Instruction += "\n\n[输入格式约定] 上游 " + n.Name +
+					" 的产出格式为 " + n.Output + "，按该约定消费。"
+			}
+		}
 	}
 
 	// DAG 无环校验：复用 topoSort（在 newPipeline 里做），这里先做一次
@@ -418,7 +424,7 @@ func (a *App) CreatePipelineTool() NamedTool {
 				if workDir != "" {
 					// 运行目录：<workdir>/<状态目录>/pipelines/<runID>/（状态目录默认 .yume），内含
 					// run.json（快照）与各节点轨迹 <node>.jsonl。
-					runDir = statedir.Join(workDir, "pipelines", runID)
+					runDir = a.stateDirJoin(workDir, "pipelines", runID)
 					if err := os.MkdirAll(runDir, 0o755); err == nil {
 						defer func() { // 兜底定格：异常路径也留下快照
 							b, _ := json.MarshalIndent(snap, "", "  ")

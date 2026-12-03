@@ -372,3 +372,50 @@ func TestLoopFix_ToolPanicRecovered(t *testing.T) {
 		t.Fatalf("panic 应转为错误结果: %q", r)
 	}
 }
+
+type alwaysBlockStopHook struct{ calls int }
+
+func (h *alwaysBlockStopHook) RunPreToolUse(context.Context, string, json.RawMessage) (bool, string, error) {
+	return false, "", nil
+}
+func (h *alwaysBlockStopHook) RunPostToolUse(context.Context, string, json.RawMessage, string, error) {
+}
+func (h *alwaysBlockStopHook) RunStop(context.Context, string, string, []message.Message) (bool, string, error) {
+	h.calls++
+	return true, "keep going", nil
+}
+
+// StopHook 持续 block 必须受上限/MaxTurns 约束，不得死循环；SuspendGate.Suspend 可从外部真正挂起与唤醒循环。
+func TestLoopFix_StopHookBoundedAndSuspendGate(t *testing.T) {
+	hook := &alwaysBlockStopHook{}
+	p := &scriptProvider{script: func(ctx context.Context, n int, ch chan<- provider.StreamEvent) {
+		ch <- text("hi")
+		ch <- done(provider.StopEndTurn)
+	}}
+	l := New(Config{Provider: p, Hooks: hook, MaxTurns: 10})
+	drain(l, context.Background(), "go")
+	if hook.calls > 5 {
+		t.Fatalf("StopHook 连续拦截应有上限防止无限循环, calls=%d", hook.calls)
+	}
+
+	gate := NewSuspendGate()
+	gate.Suspend()
+	p2 := &scriptProvider{script: func(ctx context.Context, n int, ch chan<- provider.StreamEvent) {
+		ch <- text("after-resume")
+		ch <- done(provider.StopEndTurn)
+	}}
+	l2 := New(Config{Provider: p2, SuspendGate: gate})
+	evCh := l2.Run(context.Background(), "go")
+	sawSuspend := false
+	for ev := range evCh {
+		if ev.Type == EvtProgress && ev.StatusKey == "suspend" && ev.Text != "" {
+			sawSuspend = true
+			if !gate.Resume() {
+				t.Fatal("挂起后 Resume 应返回 true")
+			}
+		}
+	}
+	if !sawSuspend {
+		t.Fatal("外部调用 Suspend() 后循环应进入挂起检查点")
+	}
+}

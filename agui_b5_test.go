@@ -452,7 +452,14 @@ func TestB5_CustomReasoningAndSubagents(t *testing.T) {
 	}}}
 	app := New(WithProvider(prov), WithSystemPrompt("MAIN"), WithSessionManager(session.NewManager(session.NewMemoryStore())),
 		WithApprover(AutoApprover()), WithSubagentStream(SubagentStreamFull))
-	app.Tool("emit", emitterTool("acme.canvas_command"))
+	app.Tool("emit", ToolDef{
+		Description: "emit custom event",
+		Input:       struct{}{},
+		Permission:  ReadOnly,
+		Execute: func(ctx Context, _ struct{}) (string, error) {
+			return "emitted", ctx.Emit("acme.canvas_command", map[string]any{"op": "draw"})
+		},
+	})
 	tools, _ := app.AgentTools("emit")
 	app.Tool("Agent_sub", app.AgentTool(agent.Definition{Name: "sub", SystemPrompt: "SUB", Tools: tools, MaxTurns: 4}))
 	frames := postAGUI(t, aguiServer(t, app), agui.RunAgentInput{ThreadID: "b5-s", RunID: "r1", Messages: []agui.Message{userMsg("u1", "派个子代理")}}, false)

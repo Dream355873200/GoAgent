@@ -118,13 +118,14 @@ type eventHub struct {
 	logs       map[string]*sessionLog
 	lastSweep  time.Time
 	sweepEvery time.Duration
-	// released 记录已释放日志的下一个 seq：同一进程内重建时从这里续号，
-	// 墙钟回拨也不会让 seq 倒退。
-	released map[string]int64
+	// highWater 记录已释放日志的最大下一个 seq（全局单调高水位）：
+	// 既保证任意会话释放后重建时 seq 严格递增（墙钟回拨也不倒退），又避免
+	// 按 sessionID 永久保存墓碑导致无界内存增长。
+	highWater int64
 }
 
 func newEventHub(cfg SessionStreamConfig) *eventHub {
-	return &eventHub{cfg: cfg.withDefaults(), logs: map[string]*sessionLog{}, released: map[string]int64{}, sweepEvery: sweepInterval}
+	return &eventHub{cfg: cfg.withDefaults(), logs: map[string]*sessionLog{}, sweepEvery: sweepInterval}
 }
 
 // log 返回会话的日志（不存在则创建），顺带释放闲置过久的日志。
@@ -145,13 +146,12 @@ func (h *eventHub) log(sessionID string) *sessionLog {
 		l.addWatcher(0)
 		return l
 	}
-	// seq 起点取微秒时间戳：进程重启或日志释放后重建，新 seq 总大于此前
-	// 发出的任何 seq，客户端带着旧游标来续传时能识别出缺口。
+	// seq 起点取微秒时间戳与全局高水位的较大值：进程重启或日志释放后重建，
+	// 新 seq 总大于此前发出的任何 seq，客户端带着旧游标来续传时能识别出缺口。
 	base := now.UnixMicro()
-	if prev := h.released[sessionID]; prev > base {
-		base = prev
+	if h.highWater > base {
+		base = h.highWater
 	}
-	delete(h.released, sessionID)
 	l := newSessionLog(sessionID, h.cfg, base)
 	h.logs[sessionID] = l
 	return l
@@ -173,9 +173,20 @@ func (h *eventHub) close(sessionID string) {
 	}
 }
 
+// closeAll 释放全部会话日志（App.Close 调用）。
+func (h *eventHub) closeAll() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, l := range h.logs {
+		h.releaseLocked(id, l)
+	}
+}
+
 func (h *eventHub) releaseLocked(id string, l *sessionLog) {
 	delete(h.logs, id)
-	h.released[id] = l.close()
+	if next := l.close(); next > h.highWater {
+		h.highWater = next
+	}
 }
 
 // sessionLog 是一个会话的事件日志。
@@ -497,9 +508,19 @@ func (a *App) teeSessionRun(ctx context.Context, sessionID string, events chan<-
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		dropped := false
 		for ev := range inner {
 			l.append(SessionEvent{Kind: SessionRunEvent, RunID: runID, Event: logEvent(ev)})
-			events <- ev
+			if dropped {
+				continue
+			}
+			select {
+			case events <- ev:
+			case <-ctx.Done():
+				// 消费方不再读取且运行已取消时停止阻塞，避免泄漏转发协程；
+				// 仍继续把剩余事件排空进会话日志，保证断线续传可见。
+				dropped = true
+			}
 		}
 	}()
 	return inner, func() {
@@ -509,12 +530,9 @@ func (a *App) teeSessionRun(ctx context.Context, sessionID string, events chan<-
 	}
 }
 
-// logEvent 去掉不进日志的字段：完整对话记录（EventDone 携带，由会话存储
-// 负责）与 SDK 审批回调。
+// logEvent 去掉不进日志的字段：完整对话记录（EventDone 携带，由会话存储负责）。
 func logEvent(ev Event) Event {
 	ev.Messages = nil
-	ev.Approve = nil
-	ev.Deny = nil
 	return ev
 }
 

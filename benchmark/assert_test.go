@@ -177,3 +177,14 @@ func TestUnknownAssertType(t *testing.T) {
 		t.Errorf("未知类型报错应附可用清单: %v", err)
 	}
 }
+
+func TestToolUsedWildcardIsolatedAndEmptyArray(t *testing.T) {
+	out := benchmark.TargetOutput{ToolCalls: []benchmark.ToolCall{{Name: "ReadFile"}}}
+	v, err := evalOne(t, benchmark.Assert{Type: "tool-used", Value: []any{"Read*", "Write"}}, out)
+	if err != nil || v.Pass {
+		t.Fatalf("Read* 不应误把未调用的 Write 也判通过: v=%+v err=%v", v, err)
+	}
+	if _, err := evalOne(t, benchmark.Assert{Type: "contains", Value: []any{}}, out); err == nil {
+		t.Fatal("空数组 Value 应报错而非产生 NaN 分数")
+	}
+}

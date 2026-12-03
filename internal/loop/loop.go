@@ -262,6 +262,7 @@ type loopState struct {
 	turnCount                   int
 	maxOutputRecoveryCount      int
 	thinkingOnlyRecoveryCount   int
+	stopHookBlockCount          int
 	hasAttemptedReactiveCompact bool
 	usingFallback               bool
 	// lastInputTokens 记录上一轮请求实际占用的上下文 token 数（含缓存读写），
@@ -560,10 +561,10 @@ mainLoop:
 			return
 		}
 
-		// 挂起检查点：宿主经 SuspendGate 发起挂起（非取消）时，循环在此
+		// 挂起检查点：宿主经 SuspendGate.Suspend() 发起挂起（非取消）时，循环在此
 		// 阻塞等待唤醒。挂起期间内存态（消息序列/执行位置）完整保留，
 		// 唤醒后从本行继续——「挂起点恢复」而非重跑。
-		if l.cfg.SuspendGate != nil && l.cfg.SuspendGate.IsWaiting() {
+		if l.cfg.SuspendGate != nil && l.cfg.SuspendGate.ShouldSuspend() {
 			l.logInfo("循环挂起中，等待唤醒 · turn=%d msgs=%d", state.turnCount+1, len(state.messages))
 			out <- Event{Type: EvtProgress, StatusKey: "suspend", Text: "已挂起，等待外部信号"}
 			resumed, suspendErr := l.cfg.SuspendGate.Wait(ctx)
@@ -925,15 +926,19 @@ mainLoop:
 			}
 
 			// Stop Hooks（统一扩展点：hooks 包 EventStop）。
-			if l.cfg.Hooks != nil {
+			// 每次拦截计入轮次（受 MaxTurns 约束）并设置连续拦截上限，防止 hook 永不放行造成死循环。
+			const maxStopHookBlocks = 5
+			if l.cfg.Hooks != nil && state.stopHookBlockCount < maxStopHookBlocks {
 				block, msg, err := l.cfg.Hooks.RunStop(ctx, string(stopReason), assistantText, state.messages)
 				if err != nil {
 					out <- Event{Type: EvtError, Error: fmt.Errorf("stop hook 错误: %w", err)}
 					return
 				}
 				if block {
+					state.stopHookBlockCount++
+					state.turnCount++
 					l.appendMessage(state, message.NewMetaMessage(msg))
-					l.logWarn("stop hook 阻止退出: %s", msg)
+					l.logWarn("stop hook 阻止退出 (%d/%d): %s", state.stopHookBlockCount, maxStopHookBlocks, msg)
 					out <- Event{Type: EvtProgress, Text: fmt.Sprintf("stop hook 阻止退出: %s", msg)}
 					continue
 				}
@@ -1003,6 +1008,7 @@ mainLoop:
 
 		// ⑨ 后处理。
 		state.turnCount++
+		state.stopHookBlockCount = 0
 		state.hasAttemptedReactiveCompact = false
 		l.logInfo("turn=%d 完成: tools=%d context_tokens=%d msgs=%d",
 			state.turnCount, len(ordered), state.lastInputTokens, len(state.messages))

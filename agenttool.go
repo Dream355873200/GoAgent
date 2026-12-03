@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Dream355873200/GoAgent/agent"
@@ -82,9 +83,12 @@ func AgentToolOf(def agent.Definition, prov provider.Provider) ToolDef {
 //	    Tools: tools, MaxTurns: 20,
 //	}))
 func (a *App) AgentTool(def agent.Definition) ToolDef {
-	a.mu.RLock()
-	traceFn := a.config.subAgentTraceFn
-	a.mu.RUnlock()
+	traceFn := func(ctx Context) string {
+		a.mu.RLock()
+		cfg := a.config
+		a.mu.RUnlock()
+		return cfg.resolveSubAgentTraceDir(ctx)
+	}
 	return agentToolDef(def, a.Provider, a.BgTasks, traceFn)
 }
 
@@ -195,11 +199,15 @@ func startBackgroundAgent(ctx Context, mgr *bgtask.Manager, def agent.Definition
 	runCtx, stop := context.WithCancelCause(context.WithoutCancel(ctx.Context))
 	rt := sessionRuntimeFrom(ctx)
 	path := agentID
-	var taskID string
+	// 用原子指针保存 taskID，避免 rt.agents.start 注册的 cancel 闭包在
+	// RegisterAgent 返回前被并发触发导致数据竞态。
+	var taskIDPtr atomic.Pointer[string]
 	if rt != nil {
 		handle, err := rt.agents.start(agentID, agentIDFrom(ctx), def.Name, true, func(reason string) {
 			stop(&agentInterrupt{reason: reason})
-			_ = mgr.Kill(taskID)
+			if p := taskIDPtr.Load(); p != nil && *p != "" {
+				_ = mgr.Kill(*p)
+			}
 		})
 		if err != nil {
 			stop(nil)
@@ -209,6 +217,11 @@ func startBackgroundAgent(ctx Context, mgr *bgtask.Manager, def agent.Definition
 		runCtx = loop.WithChildSteering(withAgentID(runCtx, agentID), handle.lane)
 	}
 	taskID, taskCtx, cancel := mgr.RegisterAgent(ctx.SessionID, def.Name, task, def.Name, def.Model, toolUseID)
+	taskIDPtr.Store(&taskID)
+	// 若在 RegisterAgent 之前就已被 InterruptAgent 取消，立即同步终止后台任务。
+	if runCtx.Err() != nil {
+		_ = mgr.Kill(taskID)
+	}
 	context.AfterFunc(taskCtx, func() { stop(nil) })
 	if rt != nil {
 		rt.agents.setTask(agentID, taskID)
@@ -334,12 +347,16 @@ func (a *App) AgentTools(names ...string) ([]agent.ToolDef, error) {
 			inputSchema = schema.AsMap(rt.inputSchema)
 		}
 		toolName := name
-		out = append(out, agent.ToolDef{
-			Name:        name,
-			Description: def.Description,
-			InputSchema: rt.inputSchema,
-			Permission:  permission.Level(def.Permission),
-			Serial:      !def.Concurrent,
+			serial := !def.Concurrent
+			if def.Effect != EffectDefault {
+				serial = def.Effect == EffectExclusive
+			}
+			out = append(out, agent.ToolDef{
+				Name:        name,
+				Description: def.Description,
+				InputSchema: rt.inputSchema,
+				Permission:  permission.Level(def.Permission),
+				Serial:      serial,
 			Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
 				if inputSchema != nil {
 					if err := schema.Validate(inputSchema, input); err != nil {

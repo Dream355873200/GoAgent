@@ -112,19 +112,20 @@ type PermissionHandler struct {
 	pending  sync.Map // requestID → *PermissionRequest
 	streams  *streamBus[*PermissionRequest]
 	nextID   atomic.Int64
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	closed   bool
+	done     chan struct{}
 	// router 把请求发布到会话事件日志（HTTP 模式安装，见 installSessionRouting）：
 	// 没有显式 Subscribe 的会话经它到达所有挂在该会话上的连接。
 	router func(*PermissionRequest) bool
 }
 
 // NewPermissionHandler 创建异步权限处理器。
-// bufSize 是请求 channel 的缓冲区大小，默认 16。
 func NewPermissionHandler() *PermissionHandler {
 	return &PermissionHandler{
 		requests: make(chan *PermissionRequest, 16),
 		streams:  newStreamBus[*PermissionRequest](),
+		done:     make(chan struct{}),
 	}
 }
 
@@ -212,14 +213,28 @@ func (h *PermissionHandler) PendingBySession(sessionID string) []*PermissionRequ
 	return out
 }
 
-// Close 关闭请求 channel。在会话结束时调用。
+// Close 关闭请求通道、释放所有会话订阅并解除全部等待中的审批（幂等）。
 func (h *PermissionHandler) Close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if !h.closed {
-		h.closed = true
-		close(h.requests)
+	if h.closed {
+		h.mu.Unlock()
+		return
 	}
+	h.closed = true
+	if h.done != nil {
+		close(h.done)
+	}
+	close(h.requests)
+	h.mu.Unlock()
+
+	h.streams.CloseAll()
+	h.pending.Range(func(k, v any) bool {
+		if req, ok := v.(*PermissionRequest); ok {
+			req.Deny("审批处理器已关闭")
+		}
+		h.pending.Delete(k)
+		return true
+	})
 }
 
 // Approve 实现 Approver 接口（不带 ctx：无法取消、也拿不到会话）。
@@ -240,13 +255,14 @@ func (h *PermissionHandler) ApproveWithContext(ctx context.Context, toolName str
 // ApproveWithReason 同 ApproveWithContext，并返回拒绝原因（实现 ReasonApprover）：
 // Resolve / ResolveForSession 给出的 reason 由此写进交给模型的工具结果。
 func (h *PermissionHandler) ApproveWithReason(ctx context.Context, toolName string, input string, perm Permission) (bool, bool, string) {
-	h.mu.Lock()
+	h.mu.RLock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.RUnlock()
 		return false, false, ""
 	}
 	router := h.router
-	h.mu.Unlock()
+	done := h.done
+	h.mu.RUnlock()
 
 	requestID := newRequestID("perm")
 	responseCh := make(chan permissionResponse, 1)
@@ -266,21 +282,34 @@ func (h *PermissionHandler) ApproveWithReason(ctx context.Context, toolName stri
 	h.pending.Store(requestID, req)
 
 	if h.streams.Send(req.SessionID, req) || (router != nil && router(req)) {
-		return h.wait(ctx, requestID, responseCh)
+		return h.wait(ctx, requestID, responseCh, done)
 	}
 
-	// 兜底：发到共享 channel（直连消费模式）。
-	select {
-	case h.requests <- req:
-	case <-ctx.Done():
+	// 兜底：发到共享 channel（直连消费模式）。在 RLock 下发送，与 Close() 的写锁互斥，
+	// 杜绝向已关闭 channel 发送导致 panic。
+	h.mu.RLock()
+	if h.closed {
+		h.mu.RUnlock()
 		h.pending.Delete(requestID)
 		return false, false, ""
 	}
-	return h.wait(ctx, requestID, responseCh)
+	select {
+	case h.requests <- req:
+		h.mu.RUnlock()
+	case <-done:
+		h.mu.RUnlock()
+		h.pending.Delete(requestID)
+		return false, false, ""
+	case <-ctx.Done():
+		h.mu.RUnlock()
+		h.pending.Delete(requestID)
+		return false, false, ""
+	}
+	return h.wait(ctx, requestID, responseCh, done)
 }
 
-// wait 等待前端回复，ctx 取消时按拒绝处理。
-func (h *PermissionHandler) wait(ctx context.Context, requestID string, responseCh chan permissionResponse) (bool, bool, string) {
+// wait 等待前端回复，ctx 取消或 handler 关闭时按拒绝处理。
+func (h *PermissionHandler) wait(ctx context.Context, requestID string, responseCh chan permissionResponse, done <-chan struct{}) (bool, bool, string) {
 	select {
 	case resp := <-responseCh:
 		h.pending.Delete(requestID)
@@ -288,6 +317,9 @@ func (h *PermissionHandler) wait(ctx context.Context, requestID string, response
 			return false, false, "这次调用不支持修改参数后执行"
 		}
 		return resp.allow, resp.always, resp.reason
+	case <-done:
+		h.pending.Delete(requestID)
+		return false, false, "审批处理器已关闭"
 	case <-ctx.Done():
 		h.pending.Delete(requestID)
 		return false, false, ""

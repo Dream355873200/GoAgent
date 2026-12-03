@@ -140,3 +140,29 @@ func TestMaybeDisableToolImages(t *testing.T) {
 		t.Fatalf("编码类错误（不含 image_url）不应触发降级")
 	}
 }
+
+// 用户消息内嵌 image 块必须转成 content-parts（不丢图），且 o3/gpt-5 发送 max_completion_tokens。
+func TestUserImageAndMaxCompletionTokens(t *testing.T) {
+	p := New(Config{Model: "o3"})
+	req := &provider.Request{
+		MaxTokens: 2048,
+		Messages: []message.Message{{
+			Role: message.RoleUser,
+			Content: []message.ContentBlock{
+				{Type: "text", Text: "看这张图"},
+				{Type: "image", MediaType: "image/png", Data: "iVBORw0KGgo="},
+			},
+		}},
+	}
+	cr := p.buildChatRequest(req, false)
+	if cr.MaxCompletionTokens != 2048 || cr.MaxTokens != 0 {
+		t.Fatalf("o3 应使用 max_completion_tokens 而非 max_tokens: got max_completion=%d max=%d", cr.MaxCompletionTokens, cr.MaxTokens)
+	}
+	if len(cr.Messages) != 1 {
+		t.Fatalf("期望 1 条消息, got %d", len(cr.Messages))
+	}
+	parts, ok := cr.Messages[0].Content.([]chatContentPart)
+	if !ok || len(parts) != 2 || parts[1].Type != "image_url" || parts[1].ImageURL == nil || !strings.HasPrefix(parts[1].ImageURL.URL, "data:image/png;base64,") {
+		t.Fatalf("用户图片块应转为 image_url content part, got %#v", cr.Messages[0].Content)
+	}
+}
