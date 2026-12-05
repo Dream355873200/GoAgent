@@ -1,91 +1,10 @@
-// Package mcp — MCP 协议类型定义。
-//
-// 定义 JSON-RPC 消息格式和 MCP 特有的数据类型。
+// Package mcp — MCP 协议数据类型定义。
 package mcp
 
 import (
-	"encoding/json"
 	"fmt"
 	"strings"
 )
-
-// Request 是 JSON-RPC 请求（id 由传输层分配；通知走 Transport.Notify，不经此类型）。
-type Request struct {
-	JSONRPC string `json:"jsonrpc"`
-	ID      int64  `json:"id"`
-	Method  string `json:"method"`
-	Params  any    `json:"params,omitempty"`
-}
-
-// Response 是 JSON-RPC 响应。
-type Response struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      int64           `json:"id,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *ResponseError  `json:"error,omitempty"`
-}
-
-// ResponseError 是 JSON-RPC 错误。
-type ResponseError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-	Data    any    `json:"data,omitempty"`
-}
-
-func (e *ResponseError) Error() string {
-	return fmt.Sprintf("%s (code: %d)", e.Message, e.Code)
-}
-
-// wireMessage 线路上的任意 JSON-RPC 消息：响应（有 id 无 method）、
-// 通知（有 method 无 id）或服务端发起的请求（两者都有）。
-type wireMessage struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method,omitempty"`
-	Params  json.RawMessage `json:"params,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *ResponseError  `json:"error,omitempty"`
-}
-
-// isResponse 是否为某个请求的响应。
-func (m *wireMessage) isResponse() bool { return m.Method == "" && len(m.ID) > 0 }
-
-// isServerRequest 是否为服务端发起、需要客户端回复的请求（如 ping）。
-func (m *wireMessage) isServerRequest() bool { return m.Method != "" && len(m.ID) > 0 }
-
-// responseID 响应 id（本客户端只发整数 id；非整数 id 不属于本客户端）。
-func (m *wireMessage) responseID() (int64, bool) {
-	var id int64
-	if err := json.Unmarshal(m.ID, &id); err != nil {
-		return 0, false
-	}
-	return id, true
-}
-
-// toResponse 转为 Response。
-func (m *wireMessage) toResponse(id int64) *Response {
-	return &Response{JSONRPC: m.JSONRPC, ID: id, Result: m.Result, Error: m.Error}
-}
-
-// replyTo 服务端请求的回复：ping 回空结果，其余方法回「未实现」。
-func replyTo(m *wireMessage) map[string]any {
-	reply := map[string]any{"jsonrpc": "2.0", "id": m.ID}
-	if m.Method == "ping" {
-		reply["result"] = map[string]any{}
-	} else {
-		reply["error"] = map[string]any{"code": -32601, "message": "method not found: " + m.Method}
-	}
-	return reply
-}
-
-// notification 通知报文（无 id）。
-func notification(method string, params any) map[string]any {
-	msg := map[string]any{"jsonrpc": "2.0", "method": method}
-	if params != nil {
-		msg["params"] = params
-	}
-	return msg
-}
 
 // ToolInfo 描述 MCP 服务器提供的一个工具。
 type ToolInfo struct {
@@ -141,27 +60,4 @@ func (r *ToolCallResult) ExtractText() string {
 		}
 	}
 	return strings.Join(parts, "\n")
-}
-
-// ServerCapabilities 描述 MCP 服务器的能力。
-type ServerCapabilities struct {
-	Tools     *ToolsCapability     `json:"tools,omitempty"`
-	Resources *ResourcesCapability `json:"resources,omitempty"`
-	Prompts   *PromptsCapability   `json:"prompts,omitempty"`
-}
-
-// ToolsCapability 描述工具能力。
-type ToolsCapability struct {
-	ListChanged bool `json:"listChanged,omitempty"`
-}
-
-// ResourcesCapability 描述资源能力。
-type ResourcesCapability struct {
-	Subscribe   bool `json:"subscribe,omitempty"`
-	ListChanged bool `json:"listChanged,omitempty"`
-}
-
-// PromptsCapability 描述提示能力。
-type PromptsCapability struct {
-	ListChanged bool `json:"listChanged,omitempty"`
 }

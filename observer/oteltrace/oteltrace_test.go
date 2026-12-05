@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	goagent "github.com/Dream355873200/GoAgent"
-	"github.com/Dream355873200/GoAgent/agent"
 	"github.com/Dream355873200/GoAgent/observer/oteltrace"
 	"github.com/Dream355873200/GoAgent/provider"
 	"github.com/Dream355873200/GoAgent/provider/scripted"
@@ -69,7 +68,7 @@ func TestSpanTree(t *testing.T) {
 	inner := tp.Tracer("tool-internal")
 	app.Tool("echo", goagent.ToolDef{Description: "echo", Input: struct {
 		S string `json:"s"`
-	}{}, Permission: goagent.ReadOnly, Concurrent: true,
+	}{}, Permission: goagent.ReadOnly, Effect: goagent.EffectReadOnly,
 		Execute: func(ctx goagent.Context, in struct {
 			S string `json:"s"`
 		}) (string, error) {
@@ -80,13 +79,13 @@ func TestSpanTree(t *testing.T) {
 			}
 			return in.S, nil
 		}})
-	app.Tool("fail", goagent.ToolDef{Description: "fail", Input: struct{}{}, Permission: goagent.ReadOnly, Concurrent: true,
+	app.Tool("fail", goagent.ToolDef{Description: "fail", Input: struct{}{}, Permission: goagent.ReadOnly, Effect: goagent.EffectReadOnly,
 		Execute: func(goagent.Context, struct{}) (string, error) { return "", errors.New("磁盘满了") }})
-	tools, err := app.AgentTools("echo")
+	subTool, err := app.AgentTool(goagent.AgentDef{Name: "sub", SystemPrompt: "SUB", ToolNames: []string{"echo"}, MaxTurns: 4})
 	if err != nil {
 		t.Fatal(err)
 	}
-	app.Tool("Agent_sub", app.AgentTool(agent.Definition{Name: "sub", SystemPrompt: "SUB", Tools: tools, MaxTurns: 4}))
+	app.Tool("Agent_sub", subTool)
 
 	ctx, host := tp.Tracer("host").Start(context.Background(), "POST /chat")
 	for ev := range app.RunSession(ctx, "otel-1", "开始") {

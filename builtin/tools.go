@@ -73,10 +73,8 @@ func init() {
 }
 
 // CoreTools 返回核心内置工具，供 app.UseTools() 批量注册。
-// 包含 Read/Write/Edit/Glob/Grep/Bash/run_js/WebSearch/WebFetch。
+// 包含 Read/Write/Edit/Glob/Grep/Bash/run_js/GitCommit/WebSearch/WebFetch。
 // 不包含 AskUser/Task/Plan/BgTask 等子系统工具，需通过对应 With* Option 单独启用。
-//
-// AllTools 是 CoreTools 的别名（向后兼容）。
 func CoreTools() []goagent.NamedTool {
 	return []goagent.NamedTool{
 		{Name: "Read", Def: ReadTool()},
@@ -91,10 +89,6 @@ func CoreTools() []goagent.NamedTool {
 		{Name: "WebFetch", Def: WebFetchTool()},
 	}
 }
-
-// AllTools 是 CoreTools 的别名，向后兼容。
-// Deprecated: 请使用 CoreTools()。
-func AllTools() []goagent.NamedTool { return CoreTools() }
 
 // resolvePath 把相对路径解析到会话工作目录（WithSessionWorkDir 注入）。
 // 绝对路径原样返回；未注入工作目录时保持相对路径，由 OS 按进程 cwd 解析（旧行为）。
@@ -174,7 +168,6 @@ func ReadTool() goagent.ToolDef {
 			"同一会话内重复读取未修改的文件会短路返回（自上次读取无变化）——需要重读时说明原因。",
 		Input:      ReadInput{},
 		Permission: goagent.ReadOnly,
-		Concurrent: true,
 		Effect:     goagent.EffectReadOnly,
 		Execute: func(ctx goagent.Context, in ReadInput) (string, error) {
 			p, err := resolvePathChecked(ctx, in.FilePath, goagent.OpRead)
@@ -510,7 +503,6 @@ func GlobTool() goagent.ToolDef {
 		Description:        "按 glob 模式搜索文件。返回匹配的文件路径列表，按修改时间排序。",
 		Input:              GlobInput{},
 		Permission:         goagent.ReadOnly,
-		Concurrent:         true,
 		Effect:             goagent.EffectReadOnly,
 		MaxResultSizeChars: 50000,
 		Execute: func(ctx goagent.Context, in GlobInput) (string, error) {
@@ -678,7 +670,6 @@ func GrepTool() goagent.ToolDef {
 		Description:        "在文件内容中搜索正则表达式模式。返回匹配的文件路径和行内容。",
 		Input:              GrepInput{},
 		Permission:         goagent.ReadOnly,
-		Concurrent:         true,
 		Effect:             goagent.EffectReadOnly,
 		MaxResultSizeChars: 50000,
 		Execute: func(ctx goagent.Context, in GrepInput) (string, error) {

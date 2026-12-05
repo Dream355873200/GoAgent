@@ -25,14 +25,6 @@ func WithFileEdit() ToolOption {
 	}
 }
 
-// WithConcurrent 设置工具允许并行执行（等价于 WithEffect(EffectParallel)）。
-func WithConcurrent() ToolOption {
-	return func(d *ToolDef) {
-		d.Effect = EffectParallel
-		d.Concurrent = true
-	}
-}
-
 // WithInterruptMode 设置工具的中断行为："cancel" 或 "block"。
 func WithInterruptMode(mode string) ToolOption {
 	return func(d *ToolDef) {

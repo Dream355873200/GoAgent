@@ -87,7 +87,7 @@ type toolConfig struct {
 	deferredThreshold int // >0 时超出该数量的后续工具（如 MCP 工具）自动标为 Deferred，经 tool_search 按需激活
 	namedTools        []NamedTool
 	toolKits          []ToolKit
-	subAgentDefs      []agent.Definition
+	subAgentDefs      []AgentDef
 	subagentStream    string
 	maxSubagents      int
 	mcpServers        []agent.MCPServerConfig
@@ -1007,21 +1007,23 @@ func WithSessionMemory(cfg sessionmem.Config) Option {
 }
 
 // WithSubAgents 注册子 agent 定义。
-// 每个 Definition 会自动生成一个 Agent_<name> 工具供 LLM 调用。
+// 每个 AgentDef 会自动生成一个 Agent_<name> 工具供 LLM 调用，可直接传 NamedTool（Tools）
+// 或按名选取 App 已注册工具（ToolNames）。
 //
 // 示例：
 //
 //	app := goagent.New(
 //	    goagent.WithSubAgents(
-//	        agent.Definition{
+//	        goagent.AgentDef{
 //	            Name:         "researcher",
 //	            Description:  "专门做代码搜索和分析的 agent",
 //	            SystemPrompt: "你是一个代码研究助手...",
+//	            ToolNames:    []string{"Read", "Glob", "Grep"},
 //	            MaxTurns:     5,
 //	        },
 //	    ),
 //	)
-func WithSubAgents(defs ...agent.Definition) Option {
+func WithSubAgents(defs ...AgentDef) Option {
 	return optionFunc(func(c *appConfig) {
 		c.subAgentDefs = append(c.subAgentDefs, defs...)
 	})

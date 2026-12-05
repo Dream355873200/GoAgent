@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dream355873200/GoAgent/agent"
 	"github.com/Dream355873200/GoAgent/bgtask"
 	"github.com/Dream355873200/GoAgent/message"
 	"github.com/Dream355873200/GoAgent/protocol"
@@ -127,13 +126,13 @@ func subApp(t *testing.T, prov *agentScript, probe func(ctx Context) (string, er
 		WithApprover(AutoApprover()),
 	}
 	app := New(append(base, opts...)...)
-	app.Tool("probe", ToolDef{Description: "probe", Input: struct{}{}, Permission: ReadOnly, Concurrent: true,
+	app.Tool("probe", ToolDef{Description: "probe", Input: struct{}{}, Permission: ReadOnly, Effect: EffectReadOnly,
 		Execute: func(ctx Context, in struct{}) (string, error) { return probe(ctx) }})
-	tools, err := app.AgentTools("probe")
+	subTool, err := app.AgentTool(AgentDef{Name: "sub", SystemPrompt: "SUB", ToolNames: []string{"probe"}, MaxTurns: 6})
 	if err != nil {
 		t.Fatal(err)
 	}
-	app.Tool("Agent_sub", app.AgentTool(agent.Definition{Name: "sub", SystemPrompt: "SUB", Tools: tools, MaxTurns: 6}))
+	app.Tool("Agent_sub", subTool)
 	return app
 }
 
@@ -390,8 +389,11 @@ func TestB3_HTTPSurface(t *testing.T) {
 			<-ctx.Done()
 			return "", ctx.Err()
 		}})
-	tools, _ := app.AgentTools("danger", "probe")
-	app.Tool("Agent_sub", app.AgentTool(agent.Definition{Name: "sub", SystemPrompt: "SUB", Tools: tools, MaxTurns: 6}))
+	subTool, err := app.AgentTool(AgentDef{Name: "sub", SystemPrompt: "SUB", ToolNames: []string{"danger", "probe"}, MaxTurns: 6})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Tool("Agent_sub", subTool)
 	srv := httptest.NewServer(newHTTPMux(app))
 	defer srv.Close()
 

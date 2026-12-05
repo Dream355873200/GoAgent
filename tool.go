@@ -102,16 +102,9 @@ type ToolDef struct {
 	// Permission 决定框架如何处理用户审批。
 	Permission Permission
 
-	// Concurrent 标识此工具是否可以与其他并发安全的工具并行运行。
-	// 默认 false（串行执行）。
-	// Deprecated: 使用 Effect 三级分级（只读/并行安全/独占）；
-	// Effect 非 Unset 时本字段被忽略。
-	Concurrent bool
-
-	// Effect 副作用分级（元数据）：只读 / 并行安全 / 独占。
-	// 决定执行器的并行编排——只读工具可与任何工具并行（含独占工具
-	// 运行期间），并行安全工具互不冲突地并行，独占工具串行。
-	// 零值 EffectDefault 时按 Concurrent 推导（true→并行安全，false→独占）。
+	// Effect 副作用分级（元数据）：EffectReadOnly / EffectParallel / EffectExclusive。
+	// 决定执行器的并行编排——只读工具可与任何工具并行（含独占工具运行期间），
+	// 并行安全工具互不冲突地并行，独占工具串行。零值 EffectDefault 按独占处理。
 	Effect executor.Class
 
 	// Execute 是工具的实现函数。
@@ -158,7 +151,6 @@ func toLoopEntry(name string, def ToolDef, inputSchema any) loop.ToolEntry {
 		Description:        def.Description,
 		InputSchema:        inputSchema,
 		Permission:         permission.Level(def.Permission),
-		Concurrent:         def.Concurrent,
 		Class:              def.Effect,
 		MaxResultSizeChars: def.MaxResultSizeChars,
 		InterruptBehavior:  def.InterruptMode,

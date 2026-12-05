@@ -137,8 +137,7 @@ type ToolEntry struct {
 	Description string
 	InputSchema any
 	Permission  permission.Level
-	Concurrent  bool
-	// Class 副作用分级（executor.Class）。非 Unset 时优先于 Concurrent。
+	// Class 副作用分级（executor.Class：ReadOnly / Parallel / Exclusive；零值按独占处理）。
 	Class     executor.Class
 	ExecuteFn func(ctx context.Context, input json.RawMessage) (string, error)
 
@@ -1186,14 +1185,13 @@ func (l *Loop) startTool(ctx context.Context, state *loopState, se *executor.Str
 		}
 	}
 	se.Add(ctx, executor.ToolCall{
-		ID:         tc.ID,
-		Name:       tc.Name,
-		Input:      tc.Input,
-		Class:      tool.Class,
-		Concurrent: tool.Concurrent,
-		Execute:    exec,
-		PreCheck:   l.buildPreCheck(tool, tc.Name, tc.Input, state.messages, &edited),
-		Context:    toolCtx,
+		ID:       tc.ID,
+		Name:     tc.Name,
+		Input:    tc.Input,
+		Class:    tool.Class,
+		Execute:  exec,
+		PreCheck: l.buildPreCheck(tool, tc.Name, tc.Input, state.messages, &edited),
+		Context:  toolCtx,
 	})
 }
 

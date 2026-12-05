@@ -298,19 +298,6 @@ func New(opts ...Option) *App {
 		app.autoRegisterBuiltinTools()
 	}
 
-	// 注册子 agent 工具（WithSubAgents）：与 App.AgentTool 同一实现。
-	if len(app.config.subAgentDefs) > 0 && app.provider == nil {
-		app.logger.Warn("goagent: WithSubAgents 需要 provider，子 agent 工具未注册")
-	}
-	if app.provider != nil {
-		for _, def := range app.config.subAgentDefs {
-			app.useToolsSkipDuplicates(NamedTool{Name: "Agent_" + def.Name, Def: app.AgentTool(def)})
-		}
-		if len(app.config.subAgentDefs) > 0 {
-			app.useToolsSkipDuplicates(app.AgentControlTools()...)
-		}
-	}
-
 	// 注册直接传入的工具（WithNamedTools / WithToolKits）。
 	if len(app.config.namedTools) > 0 {
 		app.useToolsSkipDuplicates(app.config.namedTools...)
@@ -322,6 +309,23 @@ func New(opts ...Option) *App {
 	// 初始化 MCP 服务器并注册其工具。
 	if len(app.config.mcpServers) > 0 {
 		app.initMCP()
+	}
+
+	// 注册子 agent 工具（WithSubAgents）：放在工具注册之后，以便 def.ToolNames 能解析
+	// Builtin / NamedTools / ToolKits / MCP 工具。
+	if len(app.config.subAgentDefs) > 0 && app.provider == nil {
+		app.logger.Warn("goagent: WithSubAgents 需要 provider，子 agent 工具未注册")
+	}
+	if app.provider != nil && len(app.config.subAgentDefs) > 0 {
+		for _, def := range app.config.subAgentDefs {
+			td, err := app.AgentTool(def)
+			if err != nil {
+				app.logger.Warn("goagent: 子 agent 注册失败", "name", def.Name, "error", err)
+				continue
+			}
+			app.useToolsSkipDuplicates(NamedTool{Name: "Agent_" + def.Name, Def: td})
+		}
+		app.useToolsSkipDuplicates(app.AgentControlTools()...)
 	}
 
 	return app

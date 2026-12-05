@@ -63,7 +63,7 @@ func RunJSTool() goagent.ToolDef {
 			"死循环/超时会被强制终止。",
 		Input:              RunJSInput{},
 		Permission:         goagent.Normal,
-		Concurrent:         true,
+		Effect:             goagent.EffectParallel,
 		MaxResultSizeChars: 100_000,
 		Execute: func(ctx goagent.Context, in RunJSInput) (string, error) {
 			return executeRunJS(ctx, in)

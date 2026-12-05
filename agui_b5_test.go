@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Dream355873200/GoAgent/agent"
 	"github.com/Dream355873200/GoAgent/protocol/agui"
 	"github.com/Dream355873200/GoAgent/provider"
 	"github.com/Dream355873200/GoAgent/session"
@@ -456,8 +455,11 @@ func TestB5_CustomReasoningAndSubagents(t *testing.T) {
 			return "emitted", ctx.Emit("acme.canvas_command", map[string]any{"op": "draw"})
 		},
 	})
-	tools, _ := app.AgentTools("emit")
-	app.Tool("Agent_sub", app.AgentTool(agent.Definition{Name: "sub", SystemPrompt: "SUB", Tools: tools, MaxTurns: 4}))
+	subTool, err := app.AgentTool(AgentDef{Name: "sub", SystemPrompt: "SUB", ToolNames: []string{"emit"}, MaxTurns: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.Tool("Agent_sub", subTool)
 	frames := postAGUI(t, aguiServer(t, app), agui.RunAgentInput{ThreadID: "b5-s", RunID: "r1", Messages: []agui.Message{userMsg("u1", "派个子代理")}}, false)
 
 	started := findFrame(frames, agui.TypeSubagentStarted)

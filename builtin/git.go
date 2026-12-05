@@ -25,7 +25,7 @@ func GitCommitTool() goagent.ToolDef {
 			"修复一个缺陷、测试全绿后调用，让每个里程碑都有可回退的存档点。没有变更时返回「无变更」。",
 		Input:      gitCommitInput{},
 		Permission: goagent.Normal, // 版本历史是有分量的写操作
-		Concurrent: false,
+		Effect:     goagent.EffectExclusive,
 		Execute: func(ctx goagent.Context, in gitCommitInput) (string, error) {
 			if strings.TrimSpace(in.Message) == "" {
 				return "", errGitMsgEmpty

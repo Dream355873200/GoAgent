@@ -33,8 +33,7 @@ type Config struct {
 type Class int
 
 const (
-	// ClassUnset 未显式分级——按兼容字段 Concurrent 推导
-	// （true→Parallel，false→Exclusive）。
+	// ClassUnset 未显式分级——默认按 ClassExclusive（独占）处理。
 	ClassUnset Class = iota
 	ClassExclusive
 	ClassParallel
@@ -53,13 +52,9 @@ type ToolCall struct {
 	ID    string
 	Name  string
 	Input json.RawMessage
-	// Class 副作用分级。非 Unset 时优先生效；Unset 时按 Concurrent 推导。
-	Class Class
-	// Concurrent 兼容字段：旧代码用 bool 标记「可并行」。
-	// Class 显式分级存在时被忽略。新代码请用 Class。
-	// Deprecated: 使用 Class。
-	Concurrent bool
-	Execute    ExecuteFn
+	// Class 副作用分级（ClassReadOnly / ClassParallel / ClassExclusive；未设置时按独占处理）。
+	Class   Class
+	Execute ExecuteFn
 	// PreCheck 在执行前调用（权限检查、中间件、hooks 等）。
 	// 为 nil 时跳过预检查直接执行。
 	// 对齐 Claude Code 的 StreamingToolExecutor 在 executeTool 内做权限检查。
@@ -68,13 +63,10 @@ type ToolCall struct {
 	Context func(context.Context) context.Context
 }
 
-// effect 返回调用的有效分级（显式 Class 优先，兼容字段兜底）。
+// effect 返回调用的有效分级（未设置时默认为 ClassExclusive）。
 func (c ToolCall) effect() Class {
 	if c.Class != ClassUnset {
 		return c.Class
-	}
-	if c.Concurrent {
-		return ClassParallel
 	}
 	return ClassExclusive
 }

@@ -104,7 +104,7 @@ func TaskCreateTool(store task.StoreInterface) goagent.ToolDef {
 		Description: "创建一个新任务。用于跟踪多步骤工作的进度。",
 		Input:       taskCreateInput{},
 		Permission:  goagent.ReadOnly,
-		Concurrent:  true,
+		Effect:      goagent.EffectParallel,
 		Execute: func(ctx goagent.Context, in taskCreateInput) (string, error) {
 			t := storeFor(ctx, store).Create(in.Subject, in.Description, "", nil)
 			return fmt.Sprintf("已创建任务 #%s: %s", t.ID, t.Subject), nil
@@ -134,7 +134,7 @@ func TaskUpdateTool(store task.StoreInterface) goagent.ToolDef {
 		Description: "更新任务的状态或字段。",
 		Input:       taskUpdateInput{},
 		Permission:  goagent.ReadOnly,
-		Concurrent:  true,
+		Effect:      goagent.EffectParallel,
 		Execute: func(ctx goagent.Context, in taskUpdateInput) (string, error) {
 			patch := task.UpdatePatch{
 				Subject:     in.Subject,
@@ -161,7 +161,6 @@ func TaskGetTool(store task.StoreInterface) goagent.ToolDef {
 		Description: "获取任务的完整详情。",
 		Input:       taskGetInput{},
 		Permission:  goagent.ReadOnly,
-		Concurrent:  true,
 		Effect:      goagent.EffectReadOnly,
 		Execute: func(ctx goagent.Context, in taskGetInput) (string, error) {
 			t := storeFor(ctx, store).Get(in.TaskID)
@@ -189,7 +188,6 @@ func TaskListTool(store task.StoreInterface) goagent.ToolDef {
 		Description: "列出所有任务的摘要。",
 		Input:       struct{}{},
 		Permission:  goagent.ReadOnly,
-		Concurrent:  true,
 		Effect:      goagent.EffectReadOnly,
 		Execute: func(ctx goagent.Context, in struct{}) (string, error) {
 			summaries := storeFor(ctx, store).ListSummaries()
@@ -464,7 +462,6 @@ func CronListTool(sched *cron.Scheduler) goagent.ToolDef {
 		Description: "列出所有定时任务。",
 		Input:       struct{}{},
 		Permission:  goagent.ReadOnly,
-		Concurrent:  true,
 		Effect:      goagent.EffectReadOnly,
 		Execute: func(ctx goagent.Context, in struct{}) (string, error) {
 			jobs := sched.List()
@@ -537,7 +534,7 @@ func TaskStopTool(store bgtask.StoreInterface) goagent.ToolDef {
 		Description: "停止一个正在运行的后台任务（agent 或 shell）。",
 		Input:       taskStopInput{},
 		Permission:  goagent.Normal,
-		Concurrent:  true,
+		Effect:      goagent.EffectParallel,
 		Execute: func(ctx goagent.Context, in taskStopInput) (string, error) {
 			return store.ExecuteStop(mustMarshal(in))
 		},
@@ -556,7 +553,7 @@ func TaskOutputTool(store bgtask.StoreInterface) goagent.ToolDef {
 		Description: "获取后台任务的输出。block=true 时阻塞等待完成。",
 		Input:       taskOutputInput{},
 		Permission:  goagent.ReadOnly,
-		Concurrent:  true,
+		Effect:      goagent.EffectReadOnly,
 		Execute: func(ctx goagent.Context, in taskOutputInput) (string, error) {
 			return store.ExecuteOutput(mustMarshal(in))
 		},

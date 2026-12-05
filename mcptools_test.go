@@ -43,7 +43,9 @@ func TestMCPToolDefKeepsSchemaAndPassesRawInput(t *testing.T) {
 		t.Fatalf("显式 Schema 应原样下发，得到 %v", entrySchema)
 	}
 
-	tools, err := app.AgentTools("mcp__fs__read", "Echo")
+	app.mu.RLock()
+	tools, err := app.resolveAgentToolsLocked([]string{"mcp__fs__read", "Echo"}, false)
+	app.mu.RUnlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +58,7 @@ func TestMCPToolDefKeepsSchemaAndPassesRawInput(t *testing.T) {
 	if out, err := tools[1].Execute(context.Background(), json.RawMessage(`{"msg":"hi"}`)); err != nil || out != "hi" {
 		t.Fatalf("结构体入参工具: out=%q err=%v", out, err)
 	}
-	if _, err := app.AgentTools("Nope"); err == nil {
+	if _, err := app.AgentTool(AgentDef{Name: "bad", ToolNames: []string{"Nope"}}); err == nil {
 		t.Fatal("未注册工具应报错")
 	}
 

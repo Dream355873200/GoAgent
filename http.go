@@ -1393,12 +1393,7 @@ func toolEffectInfo(def ToolDef) (effectName string, concurrent bool) {
 		return "read_only", true
 	case EffectParallel:
 		return "parallel", true
-	case EffectExclusive:
-		return "exclusive", false
 	default:
-		if def.Concurrent {
-			return "parallel", true
-		}
 		return "exclusive", false
 	}
 }

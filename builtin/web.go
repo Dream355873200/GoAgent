@@ -27,7 +27,6 @@ func WebSearchTool() goagent.ToolDef {
 			"用于查找最新信息、技术文档、新闻等。",
 		Input:              WebSearchInput{},
 		Permission:         goagent.ReadOnly,
-		Concurrent:         true,
 		Effect:             goagent.EffectReadOnly,
 		MaxResultSizeChars: 50000,
 		Execute: func(ctx goagent.Context, in WebSearchInput) (string, error) {
@@ -184,7 +183,6 @@ func WebFetchToolWith(cfg WebFetchConfig) goagent.ToolDef {
 			"用于获取文档、博客文章、技术资料等。",
 		Input:              WebFetchInput{},
 		Permission:         goagent.ReadOnly,
-		Concurrent:         true,
 		Effect:             goagent.EffectReadOnly,
 		MaxResultSizeChars: 100000,
 		Execute: func(ctx goagent.Context, in WebFetchInput) (string, error) {

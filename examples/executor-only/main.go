@@ -35,27 +35,27 @@ func batchDemo(exec *executor.Executor) {
 	calls := []executor.ToolCall{
 		{
 			ID: "1", Name: "read_file",
-			Input:      json.RawMessage(`{"path":"main.go"}`),
-			Concurrent: true,
-			Execute:    mockTool("read_file", 100*time.Millisecond),
+			Input:   json.RawMessage(`{"path":"main.go"}`),
+			Class:   executor.ClassReadOnly,
+			Execute: mockTool("read_file", 100*time.Millisecond),
 		},
 		{
 			ID: "2", Name: "read_file",
-			Input:      json.RawMessage(`{"path":"go.mod"}`),
-			Concurrent: true,
-			Execute:    mockTool("read_file", 80*time.Millisecond),
+			Input:   json.RawMessage(`{"path":"go.mod"}`),
+			Class:   executor.ClassReadOnly,
+			Execute: mockTool("read_file", 80*time.Millisecond),
 		},
 		{
 			ID: "3", Name: "run_command",
-			Input:      json.RawMessage(`{"cmd":"go test ./..."}`),
-			Concurrent: false, // serial — not safe to run in parallel
-			Execute:    mockTool("run_command", 200*time.Millisecond),
+			Input:   json.RawMessage(`{"cmd":"go test ./..."}`),
+			Class:   executor.ClassExclusive, // serial — not safe to run in parallel
+			Execute: mockTool("run_command", 200*time.Millisecond),
 		},
 		{
 			ID: "4", Name: "read_file",
-			Input:      json.RawMessage(`{"path":"README.md"}`),
-			Concurrent: true,
-			Execute:    mockTool("read_file", 50*time.Millisecond),
+			Input:   json.RawMessage(`{"path":"README.md"}`),
+			Class:   executor.ClassReadOnly,
+			Execute: mockTool("read_file", 50*time.Millisecond),
 		},
 	}
 
@@ -83,19 +83,19 @@ func streamingDemo(exec *executor.Executor) {
 
 	se.Add(ctx, executor.ToolCall{
 		ID: "s1", Name: "read_file",
-		Input:      json.RawMessage(`{"path":"config.yaml"}`),
-		Concurrent: true,
-		Execute:    mockTool("read_file", 150*time.Millisecond),
+		Input:   json.RawMessage(`{"path":"config.yaml"}`),
+		Class:   executor.ClassReadOnly,
+		Execute: mockTool("read_file", 150*time.Millisecond),
 	})
-	fmt.Println("  → Added read_file (concurrent)")
+	fmt.Println("  → Added read_file (read_only)")
 
 	time.Sleep(50 * time.Millisecond) // simulate streaming delay
 
 	se.Add(ctx, executor.ToolCall{
 		ID: "s2", Name: "read_file",
-		Input:      json.RawMessage(`{"path":"schema.sql"}`),
-		Concurrent: true,
-		Execute:    mockTool("read_file", 100*time.Millisecond),
+		Input:   json.RawMessage(`{"path":"schema.sql"}`),
+		Class:   executor.ClassReadOnly,
+		Execute: mockTool("read_file", 100*time.Millisecond),
 	})
 	fmt.Println("  → Added read_file (concurrent)")
 

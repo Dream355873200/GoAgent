@@ -111,16 +111,11 @@ func progressReporterFrom(ctx context.Context) func(string) {
 	return report
 }
 
-// DiscoverAndConvert 连接到 MCP 服务器（已连接则跳过握手），发现工具，并转换为框架工具。
+// DiscoverAndConvert 从已连接的 MCP 客户端发现工具并转换为框架工具。
 func DiscoverAndConvert(ctx context.Context, client *Client) ([]FrameworkTool, error) {
-	if err := client.Connect(ctx); err != nil {
-		return nil, fmt.Errorf("连接 MCP 服务器失败: %w", err)
-	}
-
 	tools, err := client.ListTools(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("获取 MCP 工具列表失败: %w", err)
 	}
-
 	return ToFrameworkTools(client, tools), nil
 }

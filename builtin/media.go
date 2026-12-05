@@ -237,7 +237,7 @@ func PDFTool() goagent.ToolDef {
 		Description:        "读取 PDF 文件的文本内容。支持分页读取。",
 		Input:              PDFInput{},
 		Permission:         goagent.ReadOnly,
-		Concurrent:         true,
+		Effect:             goagent.EffectReadOnly,
 		MaxResultSizeChars: 50000,
 		Execute: func(ctx goagent.Context, in PDFInput) (string, error) {
 			return executePDF(in)
@@ -340,7 +340,7 @@ func NotebookTool() goagent.ToolDef {
 		Description: "读取 Jupyter Notebook 文件，返回代码单元和输出摘要。",
 		Input:       NotebookInput{},
 		Permission:  goagent.ReadOnly,
-		Concurrent:  true,
+		Effect:      goagent.EffectReadOnly,
 		Execute: func(ctx goagent.Context, in NotebookInput) (string, error) {
 			return executeNotebook(in)
 		},

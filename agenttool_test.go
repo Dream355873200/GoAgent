@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Dream355873200/GoAgent/agent"
 	"github.com/Dream355873200/GoAgent/message"
 	"github.com/Dream355873200/GoAgent/provider"
 )
@@ -75,25 +74,24 @@ func TestAgentToolBasicRun(t *testing.T) {
 		textMsg("角色「hero」的设定：热血少年主角"),
 	}}
 
-	def := agent.Definition{
+	type lookupInput struct {
+		Key string `json:"key"`
+	}
+	nt := NewAgentTool(AgentDef{
 		Name:         "project_assistant",
 		Description:  "回答项目设定问题",
 		SystemPrompt: "你是项目资料助手",
-		Tools: []agent.ToolDef{{
-			Name:        "lookup",
-			Description: "查询设定",
-			InputSchema: map[string]any{"type": "object"},
-			Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
-				return "hero=热血少年", nil
-			},
-		}},
-	}
-
-	tool := AgentToolOf(def, prov)
+		Provider:     prov,
+		Tools: []NamedTool{
+			InferTool("lookup", "查询设定", func(ctx context.Context, in lookupInput) (string, error) {
+				return in.Key + "=热血少年", nil
+			}),
+		},
+	})
 
 	// 经 ToolDef.call 真实路径（反射反序列化 + newContextFromStd）
 	raw, _ := json.Marshal(AgentToolInput{Task: "查询 hero 角色的设定"})
-	out, err := tool.call(context.Background(), raw)
+	out, err := nt.Def.call(context.Background(), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,26 +109,18 @@ func TestAgentToolBasicRun(t *testing.T) {
 
 // 任务透传：input.task 是子 agent 看到的唯一输入。
 func TestAgentToolTaskPassthrough(t *testing.T) {
-	var seenPrompt string
 	prov := &scriptedProvider{replies: []message.Message{textMsg("ok")}}
-	// 捕获子 agent 收到的首条 user message
-	def := agent.Definition{
-		Name: "echo",
-		Tools: []agent.ToolDef{{
-			Name:        "spy",
-			Description: "记录输入",
-			InputSchema: map[string]any{"type": "object"},
-			Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
+	nt := NewAgentTool(AgentDef{
+		Name:     "echo",
+		Provider: prov,
+		Tools: []NamedTool{
+			InferTool("spy", "记录输入", func(ctx context.Context, _ struct{}) (string, error) {
 				return "spied", nil
-			},
-		}},
-	}
-	_ = seenPrompt
-	_ = def
-
-	tool := AgentToolOf(def, prov)
+			}),
+		},
+	})
 	raw, _ := json.Marshal(AgentToolInput{Task: "做点什么"})
-	out, err := tool.call(context.Background(), raw)
+	out, err := nt.Def.call(context.Background(), raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,9 +132,9 @@ func TestAgentToolTaskPassthrough(t *testing.T) {
 // 空任务报错（LLM 可读）。
 func TestAgentToolEmptyTask(t *testing.T) {
 	prov := &scriptedProvider{}
-	tool := AgentToolOf(agent.Definition{Name: "x"}, prov)
+	nt := NewAgentTool(AgentDef{Name: "x", Provider: prov})
 	raw, _ := json.Marshal(AgentToolInput{Task: ""})
-	_, err := tool.call(context.Background(), raw)
+	_, err := nt.Def.call(context.Background(), raw)
 	if err == nil || !strings.Contains(err.Error(), "task 不能为空") {
 		t.Fatalf("空任务应报错: %v", err)
 	}
@@ -156,29 +146,26 @@ func TestAgentToolErrorPropagation(t *testing.T) {
 	prov := &scriptedProvider{replies: []message.Message{
 		toolUseMsg("t1", "boom", map[string]string{}),
 	}}
-	def := agent.Definition{
-		Name: "failing",
-		Tools: []agent.ToolDef{{
-			Name:        "boom",
-			Description: "总是失败",
-			InputSchema: map[string]any{"type": "object"},
-			Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
+	nt := NewAgentTool(AgentDef{
+		Name:     "failing",
+		Provider: prov,
+		Tools: []NamedTool{
+			InferTool("boom", "总是失败", func(ctx context.Context, _ struct{}) (string, error) {
 				return "", fmt.Errorf("领域查询后端不可用")
-			},
-		}},
-	}
-	tool := AgentToolOf(def, prov)
+			}),
+		},
+	})
 	raw, _ := json.Marshal(AgentToolInput{Task: "触发失败"})
-	_, err := tool.call(context.Background(), raw)
+	_, err := nt.Def.call(context.Background(), raw)
 	if err == nil || !strings.Contains(err.Error(), "failing") {
 		t.Fatalf("应带 agent 名透传失败: %v", err)
 	}
 }
 
-// NamedAgentTool 形态：名字 + ToolDef 可直接进 UseTools。
-func TestNamedAgentTool(t *testing.T) {
+// NewAgentTool 形态：名字 + ToolDef 可直接进 UseTools。
+func TestNewAgentToolShape(t *testing.T) {
 	prov := &scriptedProvider{replies: []message.Message{textMsg("done")}}
-	nt := NamedAgentTool("my_assistant", agent.Definition{Name: "inner", Description: "测试"}, prov)
+	nt := NewAgentTool(AgentDef{Name: "my_assistant", Description: "测试", Provider: prov})
 	if nt.Name != "my_assistant" {
 		t.Fatalf("名字应为 my_assistant: %s", nt.Name)
 	}

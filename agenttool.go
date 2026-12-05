@@ -23,24 +23,40 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// AgentTool 转接头：把一整个 agent 循环包成一个普通工具（ToolDef）。
+// AgentDef 与子 Agent 工具转接头：把一整个隔离的 agent 循环包成普通工具（NamedTool / ToolDef）。
 //
-// 与 SubAgent（WithSubAgents）是同一机制的两个朝向：
-//   - SubAgent 是**运行时委派行为**——LLM 在对话中自主决定叫哪个子 agent
-//     （WithSubAgents 注册成 Agent_<name> 工具，调不调由模型现场判断）
-//   - AgentTool 是**构造时组合零件**——开发者写代码时把某个 agent 钉死成
-//     一个固定名字的工具，可进 app.Tool() 注册表、pipeline 节点工具集、
-//     动态 Pipeline 的按名解析工具箱、路由表等一切 ToolDef 能出现的位置
+// 统一使用根包 NamedTool（InferTool 返回值）与 ToolNames（从 App 注册表按名选取），
+// 调用方无需接触底层 agent.ToolDef 或编写反射桥接代码。
 //
-// 典型用途：领域助手模式——主 agent 对话里挂一个「项目助手」工具，内部
-// 是带独立工具集的多轮 agent 循环（如 RAG 检索 + 领域查询），跑完只把
-// 最终文本回传主对话，主 agent 上下文不被检索过程撑爆。
-//
-// 执行复用 agent.Runner（与 SubAgent 同一条路径）：独立消息历史、独立
-// SystemPrompt、独立工具集、MaxTurns 上限。
+// 两个入口：
+//   - NewAgentTool(def AgentDef) NamedTool         —— 独立构造（需填 def.Provider 与 def.Tools）
+//   - (a *App) AgentTool(def AgentDef) (ToolDef, error) —— 绑定 App（动态 Provider、支持 ToolNames 与后台运行）
+//   - WithSubAgents(defs ...AgentDef)              —— 构造 App 时批量注册为 Agent_<name>
 // ---------------------------------------------------------------------------
 
-// AgentToolInput 是 AgentTool 的输入 schema。
+// AgentDef 定义一个可包装为工具的子 Agent。
+type AgentDef struct {
+	// Name 是子 agent 的名称（同时作为 NewAgentTool 的默认工具名，WithSubAgents 注册为 Agent_<Name>）。
+	Name string
+	// Description 是展示给主模型的能力描述，用于决定何时委派任务。
+	Description string
+	// SystemPrompt 是子 agent 的系统提示词。
+	SystemPrompt string
+	// Tools 直接提供给子 agent 的工具列表（直接传 InferTool 返回的 NamedTool）。
+	Tools []NamedTool
+	// ToolNames 按名从 App 已注册工具表中选取的工具名（仅 App.AgentTool / WithSubAgents 生效）。
+	ToolNames []string
+	// MaxTurns 是子 agent 的最大轮次（<=0 默认 10）。
+	MaxTurns int
+	// Model 可选模型覆盖（空则使用 Provider 当前模型）。
+	Model string
+	// MaxTokens 可选单次响应输出上限（0 由 Provider 决定）。
+	MaxTokens int
+	// Provider 可选专属 Provider（为空时 App.AgentTool 使用 App 当前 Provider）。
+	Provider provider.Provider
+}
+
+// AgentToolInput 是子 Agent 工具的输入 schema。
 type AgentToolInput struct {
 	// Task 是交给子 agent 的任务描述（会成为子 agent 的首条 user message）。
 	Task string `json:"task" desc:"交给此 agent 的完整任务描述（背景+目标+产出要求），它是子 agent 看到的唯一输入" required:"true"`
@@ -48,48 +64,104 @@ type AgentToolInput struct {
 	Background bool `json:"run_in_background,omitempty" desc:"设为 true 在后台运行：立即返回 task_id，你可以继续其他工作，完成后会自动收到通知（也可用 TaskOutput 查看、TaskStop 终止）。仅当你确实有可并行推进的工作时使用"`
 }
 
-// AgentToolOf 把一个 agent.Definition 包装成 ToolDef。
+// NewAgentTool 把一个 AgentDef 独立包装成 NamedTool，可直接传给 app.UseTools /
+// PipelineAgentDef.Tools / WithNamedTools。
 // 每次工具调用 = 一次完整的隔离 agent 运行（独立历史，跑完即弃）。
-//
-// prov 是子 agent 的 LLM provider（def.Provider 非空时以它为准）；两者
-// 都为空则调用时报错。需要跟随 App 运行时切换的 provider、或需要后台
-// 运行（run_in_background）时用 App.AgentTool。
-//
-// 示例：
-//
-//	app.Tool("project_assistant", goagent.AgentToolOf(
-//	    agent.Definition{
-//	        Name:         "project_assistant",
-//	        Description:  "回答漫剧项目的设定与进度问题",
-//	        SystemPrompt: "你是项目资料助手…",
-//	        Tools:        []agent.ToolDef{…},   // 检索世界观/角色/分镜
-//	        MaxTurns:     8,
-//	    },
-//	    prov,
-//	))
-func AgentToolOf(def agent.Definition, prov provider.Provider) ToolDef {
-	return agentToolDef(def, func() provider.Provider { return prov }, nil, nil)
+// 工具列表直接接收 InferTool 返回的 NamedTool；需动态跟随 App.Provider 或按 ToolNames
+// 从 App 注册表取工具时请使用 App.AgentTool。
+func NewAgentTool(def AgentDef) NamedTool {
+	ad := buildAgentDefinition(def, nil, false)
+	return NamedTool{
+		Name: def.Name,
+		Def:  agentToolDef(ad, func() provider.Provider { return def.Provider }, nil, nil),
+	}
 }
 
-// AgentTool 同 AgentToolOf，但 provider 在每次调用时取 App 当前的
-// provider（SetProvider 切换后立即生效）。def.Provider 非空时以它为准。
-// 启用 WithBgTaskTools 时支持 run_in_background。
-//
-// 子 agent 的工具通常取自 App 已注册的工具（见 AgentTools）：
-//
-//	tools, err := app.AgentTools("Read", "Glob", "Grep")
-//	app.Tool("Agent_explore", app.AgentTool(agent.Definition{
-//	    Name: "explore", Description: "只读探索代码库", SystemPrompt: "…",
-//	    Tools: tools, MaxTurns: 20,
-//	}))
-func (a *App) AgentTool(def agent.Definition) ToolDef {
+// AgentTool 把 AgentDef 包装为绑定当前 App 的 ToolDef：
+//   - Provider 默认跟随 App 当前 Provider（SetProvider 后立即生效，def.Provider 非空优先）
+//   - 同时支持 def.Tools（直接传 NamedTool）与 def.ToolNames（从 App 注册表按名解析，缺失即报错）
+//   - 启用 WithBgTaskTools 时自动支持 run_in_background 后台运行
+func (a *App) AgentTool(def AgentDef) (ToolDef, error) {
+	a.mu.RLock()
+	skipValidation := a.config.skipInputValidation
+	resolved, err := a.resolveAgentToolsLocked(def.ToolNames, skipValidation)
+	a.mu.RUnlock()
+	if err != nil {
+		return ToolDef{}, err
+	}
+	ad := buildAgentDefinition(def, resolved, skipValidation)
 	traceFn := func(ctx Context) string {
 		a.mu.RLock()
 		cfg := a.config
 		a.mu.RUnlock()
 		return cfg.resolveSubAgentTraceDir(ctx)
 	}
-	return agentToolDef(def, a.Provider, a.BgTasks, traceFn)
+	return agentToolDef(ad, a.Provider, a.BgTasks, traceFn), nil
+}
+
+func buildAgentDefinition(def AgentDef, fromApp []agent.ToolDef, skipValidation bool) agent.Definition {
+	tools := make([]agent.ToolDef, 0, len(fromApp)+len(def.Tools))
+	tools = append(tools, fromApp...)
+	for _, nt := range def.Tools {
+		tools = append(tools, namedToolToAgentTool(nt.Name, nt.Def, nil, skipValidation))
+	}
+	return agent.Definition{
+		Name:         def.Name,
+		Description:  def.Description,
+		SystemPrompt: def.SystemPrompt,
+		Tools:        tools,
+		MaxTurns:     def.MaxTurns,
+		Model:        def.Model,
+		MaxTokens:    def.MaxTokens,
+		Provider:     def.Provider,
+	}
+}
+
+func (a *App) resolveAgentToolsLocked(names []string, skipValidation bool) ([]agent.ToolDef, error) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	out := make([]agent.ToolDef, 0, len(names))
+	for _, name := range names {
+		rt, ok := a.tools[name]
+		if !ok {
+			return nil, fmt.Errorf("goagent: 工具 %q 未注册", name)
+		}
+		out = append(out, namedToolToAgentTool(name, rt.def, rt.inputSchema, skipValidation))
+	}
+	return out, nil
+}
+
+// namedToolToAgentTool 统一把根包 ToolDef 转为底层 agent.ToolDef，
+// 完整保留 InputSchema、入参校验、Permission、Effect、MaxResultSizeChars 与 Strict。
+func namedToolToAgentTool(name string, def ToolDef, precomputedSchema any, skipValidation bool) agent.ToolDef {
+	if precomputedSchema == nil {
+		precomputedSchema = inputSchemaOf(def)
+	}
+	var validateMap map[string]any
+	if !skipValidation {
+		validateMap = schema.AsMap(precomputedSchema)
+	}
+	toolName := name
+	d := def
+	return agent.ToolDef{
+		Name:               name,
+		Description:        d.Description,
+		InputSchema:        precomputedSchema,
+		Permission:         permission.Level(d.Permission),
+		Class:              d.Effect,
+		MaxResultSizeChars: d.MaxResultSizeChars,
+		InterruptBehavior:  d.InterruptMode,
+		Strict:             d.Strict,
+		Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
+			if validateMap != nil {
+				if err := schema.Validate(validateMap, input); err != nil {
+					return "", fmt.Errorf("工具 %q 的参数不符合其入参 schema，未执行：\n%v", toolName, err)
+				}
+			}
+			return d.call(ctx, input)
+		},
+	}
 }
 
 func agentToolDef(def agent.Definition, resolve func() provider.Provider, bgMgr func() *bgtask.Manager, traceFn func(Context) string) ToolDef {
@@ -104,7 +176,7 @@ func agentToolDef(def agent.Definition, resolve func() provider.Provider, bgMgr 
 		Description: desc,
 		Input:       AgentToolInput{},
 		Permission:  Normal,
-		Concurrent:  true,
+		Effect:      EffectParallel,
 		Execute: func(ctx Context, in AgentToolInput) (string, error) {
 			if in.Task == "" {
 				return "", fmt.Errorf("task 不能为空")
@@ -237,13 +309,13 @@ func startBackgroundAgent(ctx Context, mgr *bgtask.Manager, def agent.Definition
 			rt.agents.progress(agentID, p.Activity, p.ToolUses, p.Tokens)
 		}
 	}
-	runner := agent.NewRunner(prov).OnProgress(progress.update)
-	if rt != nil && rt.agents.fullStream() {
-		runner.ForwardTo(path)
-	}
 	go func() {
 		defer cancel()
 		defer stop(nil)
+		runner := agent.NewRunner(prov).OnProgress(progress.update)
+		if rt != nil && rt.agents.fullStream() {
+			runner.ForwardTo(path)
+		}
 		result, err := runner.Run(runCtx, def, task)
 		if err != nil {
 			status := AgentFailed
@@ -318,58 +390,6 @@ func (p *agentProgress) emit(status string, pr agent.Progress) {
 	})
 }
 
-// NamedAgentTool 是 AgentToolOf 的 NamedTool 形态（UseTools/ToolKit/节点
-// Tools 字段直接吃这个）。
-func NamedAgentTool(name string, def agent.Definition, prov provider.Provider) NamedTool {
-	return NamedTool{Name: name, Def: AgentToolOf(def, prov)}
-}
-
-// AgentTools 把 App 已注册的工具按名转成子 agent 工具（agent.ToolDef），
-// 描述、入参 schema、权限级别与并发声明与注册时一致。任一名字未注册即返回
-// 错误。
-//
-// 子 agent 在某次 agent 运行之中被调用时，这些工具的每次调用都先校验入参，
-// 再过该运行的检查链（plan 模式、中间件、hooks、权限门），按工具声明的
-// 权限级别检查——与主 agent 直接调用同一工具时一致（见 agent.Runner.Run）。
-// 不经 agent.Runner、直接调用 Execute 时只做入参校验。
-func (a *App) AgentTools(names ...string) ([]agent.ToolDef, error) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	out := make([]agent.ToolDef, 0, len(names))
-	for _, name := range names {
-		rt, ok := a.tools[name]
-		if !ok {
-			return nil, fmt.Errorf("goagent: 工具 %q 未注册", name)
-		}
-		def := rt.def
-		var inputSchema map[string]any
-		if !a.config.skipInputValidation {
-			inputSchema = schema.AsMap(rt.inputSchema)
-		}
-		toolName := name
-			serial := !def.Concurrent
-			if def.Effect != EffectDefault {
-				serial = def.Effect == EffectExclusive
-			}
-			out = append(out, agent.ToolDef{
-				Name:        name,
-				Description: def.Description,
-				InputSchema: rt.inputSchema,
-				Permission:  permission.Level(def.Permission),
-				Serial:      serial,
-			Execute: func(ctx context.Context, input json.RawMessage) (string, error) {
-				if inputSchema != nil {
-					if err := schema.Validate(inputSchema, input); err != nil {
-						return "", fmt.Errorf("工具 %q 的参数不符合其入参 schema，未执行：\n%v", toolName, err)
-					}
-				}
-				return def.call(ctx, input)
-			},
-		})
-	}
-	return out, nil
-}
-
 // ToolPermission 返回已注册工具的权限级别；未注册返回 false。
 func (a *App) ToolPermission(name string) (Permission, bool) {
 	a.mu.RLock()
@@ -398,26 +418,31 @@ func subAgentTracer(traceFn func(Context) string, ctx Context, toolUseID string)
 	if dir == "" || toolUseID == "" {
 		return nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := safename.Check("tool_use_id", toolUseID); err != nil {
 		return nil
 	}
-	path := filepath.Join(dir, safename.Sanitize(toolUseID)+".jsonl")
+	path := filepath.Join(dir, toolUseID+".jsonl")
 	var mu sync.Mutex
+	var made bool
 	return func(ev agent.AgentEvent) {
-		b, err := json.Marshal(map[string]any{
-			"ts": time.Now().UnixMilli(), "type": ev.Type, "text": ev.Text,
-			"tool": ev.Tool, "input": ev.Input, "result": ev.Result,
-		})
+		line, err := json.Marshal(struct {
+			Timestamp int64 `json:"ts"`
+			agent.AgentEvent
+		}{time.Now().UnixMilli(), ev})
 		if err != nil {
 			return
 		}
 		mu.Lock()
 		defer mu.Unlock()
+		if !made {
+			_ = os.MkdirAll(dir, 0o755)
+			made = true
+		}
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 		if err != nil {
 			return
 		}
-		defer f.Close()
-		_, _ = f.Write(append(b, '\n'))
+		_, _ = f.Write(append(line, '\n'))
+		_ = f.Close()
 	}
 }

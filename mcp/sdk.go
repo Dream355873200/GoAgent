@@ -95,7 +95,7 @@ func dialSDK(ctx context.Context, cfg ServerConfig) (*Client, error) {
 	var err error
 	if cfg.Command != "" {
 		c.stderr = &tailBuffer{max: 4096}
-		transport := &stdioTransport{cfg: StdioConfig{Command: cfg.Command, Args: cfg.Args, Env: cfg.Env, Dir: cfg.Dir}, stderr: c.stderr}
+		transport := &stdioTransport{cfg: stdioConfig{Command: cfg.Command, Args: cfg.Args, Env: cfg.Env, Dir: cfg.Dir}, stderr: c.stderr}
 		session, err = client.Connect(ctx, transport, &sdk.ClientSessionOptions{ProtocolVersion: version})
 	} else {
 		httpClient := buildMCPHTTPClient(cfg)
@@ -266,12 +266,43 @@ func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(req)
 }
 
+// stdioConfig 是 stdio 子进程启动参数。
+type stdioConfig struct {
+	Command string
+	Args    []string
+	Env     map[string]string
+	Dir     string
+}
+
+// tailBuffer 只保留最后 max 字节的写入缓冲（收集子进程 stderr 供报错）。
+type tailBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	if over := len(b.buf) - b.max; over > 0 {
+		b.buf = b.buf[over:]
+	}
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(string(b.buf))
+}
+
 // stdioTransport 启动子进程，经 SDK 的 IOTransport 收发换行分隔的 JSON-RPC。
 // stdout 上不是 JSON 的行（服务器误打到 stdout 的日志）被丢弃——否则 SDK
 // 会因解析失败断开整个会话。关闭时先关 stdin，等进程退出，超时再 SIGTERM、
 // 最后 SIGKILL（与 SDK 的 CommandTransport 一致）。
 type stdioTransport struct {
-	cfg    StdioConfig
+	cfg    stdioConfig
 	stderr *tailBuffer
 }
 

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Dream355873200/GoAgent/executor"
 	"github.com/Dream355873200/GoAgent/message"
 	"github.com/Dream355873200/GoAgent/provider"
 )
@@ -67,9 +68,9 @@ func TestRunnerRecoversToolPanic(t *testing.T) {
 	}
 }
 
-// Serial 工具不与同一轮的其他调用并行；默认的工具并行执行。
+// Exclusive 工具不与同一轮的其他调用并行；Parallel 工具并行执行。
 func TestRunnerHonorsSerialTools(t *testing.T) {
-	run := func(serial bool) int32 {
+	run := func(cls executor.Class) int32 {
 		var cur, peak atomic.Int32
 		exec := func(ctx context.Context, input json.RawMessage) (string, error) {
 			n := cur.Add(1)
@@ -92,18 +93,18 @@ func TestRunnerHonorsSerialTools(t *testing.T) {
 			{Text: "done"},
 		}}
 		def := Definition{Name: "w", Tools: []ToolDef{{
-			Name: "work", InputSchema: map[string]any{"type": "object"}, Serial: serial, Execute: exec,
+			Name: "work", InputSchema: map[string]any{"type": "object"}, Class: cls, Execute: exec,
 		}}}
 		if _, err := NewRunner(prov).Run(context.Background(), def, "go"); err != nil {
 			t.Fatal(err)
 		}
 		return peak.Load()
 	}
-	if p := run(true); p != 1 {
-		t.Fatalf("Serial 工具的最大并发应为 1，实际 %d", p)
+	if p := run(executor.ClassExclusive); p != 1 {
+		t.Fatalf("Exclusive 工具并发峰值应为 1，实际 %d", p)
 	}
-	if p := run(false); p < 2 {
-		t.Fatalf("默认工具应并行执行，实际最大并发 %d", p)
+	if p := run(executor.ClassParallel); p < 2 {
+		t.Fatalf("Parallel 工具并发峰值应 >= 2，实际 %d", p)
 	}
 }
 

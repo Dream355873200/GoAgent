@@ -17,16 +17,13 @@ func raw(t *testing.T, v any) json.RawMessage {
 	return b
 }
 
-// effect 兼容推导：旧 bool 字段 → Class。
-func TestEffectCompat(t *testing.T) {
-	if got := (ToolCall{Concurrent: true}).effect(); got != ClassParallel {
-		t.Errorf("Concurrent=true 应推导为 Parallel, got %v", got)
-	}
+// effect 默认分级：未设置 Class 时回落 ClassExclusive。
+func TestEffectDefault(t *testing.T) {
 	if got := (ToolCall{}).effect(); got != ClassExclusive {
 		t.Errorf("零值应推导为 Exclusive, got %v", got)
 	}
-	if got := (ToolCall{Concurrent: true, Class: ClassReadOnly}).effect(); got != ClassReadOnly {
-		t.Errorf("显式 Class 应优先于兼容字段, got %v", got)
+	if got := (ToolCall{Class: ClassReadOnly}).effect(); got != ClassReadOnly {
+		t.Errorf("显式 Class 应原样生效, got %v", got)
 	}
 }
 

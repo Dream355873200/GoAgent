@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Dream355873200/GoAgent/compaction"
+	"github.com/Dream355873200/GoAgent/executor"
 	"github.com/Dream355873200/GoAgent/internal/loop"
 	"github.com/Dream355873200/GoAgent/message"
 	"github.com/Dream355873200/GoAgent/permission"
@@ -48,7 +49,9 @@ type Definition struct {
 	Provider provider.Provider
 }
 
-// ToolDef 是子 agent 工具的简化定义。
+// ToolDef 是底层子 agent 运行时的工具定义。
+// 业务代码请优先在根包使用 goagent.AgentDef + goagent.NamedTool（InferTool），
+// 无需直接构造本类型。
 type ToolDef struct {
 	Name        string
 	Description string
@@ -58,9 +61,12 @@ type ToolDef struct {
 	// Permission 是工具的权限级别（零值为只读）。子 agent 在某次 agent 运行
 	// 之中被调用时，工具调用按这个级别过该运行的检查链。
 	Permission permission.Level
-	// Serial 为 true 时，该工具的调用不与同一轮的其他工具调用并行执行
-	// （默认并行）。
-	Serial bool
+	// Class 是工具的副作用分级（executor.ClassReadOnly / ClassParallel / ClassExclusive；
+	// 零值按 ClassExclusive 串行执行）。
+	Class              executor.Class
+	MaxResultSizeChars int
+	InterruptBehavior  string
+	Strict             bool
 }
 
 // RunResult 是子 agent 运行的结果。
@@ -221,12 +227,15 @@ func (r *Runner) Run(ctx context.Context, def Definition, input string) (*RunRes
 	tools := make([]loop.ToolEntry, 0, len(def.Tools))
 	for _, t := range def.Tools {
 		tools = append(tools, loop.ToolEntry{
-			Name:        t.Name,
-			Description: t.Description,
-			InputSchema: t.InputSchema,
-			Permission:  t.Permission,
-			Concurrent:  !t.Serial,
-			ExecuteFn:   t.Execute,
+			Name:               t.Name,
+			Description:        t.Description,
+			InputSchema:        t.InputSchema,
+			Permission:         t.Permission,
+			Class:              t.Class,
+			MaxResultSizeChars: t.MaxResultSizeChars,
+			InterruptBehavior:  t.InterruptBehavior,
+			Strict:             t.Strict,
+			ExecuteFn:          t.Execute,
 		})
 	}
 

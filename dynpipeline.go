@@ -229,7 +229,7 @@ func (a *App) BuildDynPipeline(spec *DynPipelineSpec) (PipelineConfig, error) {
 						"to 的合法值: " + strings.Join(n.Injects, " / "),
 					Input:      pushTaskInput{},
 					Permission: ReadOnly,
-					Concurrent: true,
+					Effect:     EffectParallel,
 					Execute: func(ctx Context, in pushTaskInput) (string, error) {
 						mp := GetMessageQueue(ctx, in.To)
 						if mp == nil {

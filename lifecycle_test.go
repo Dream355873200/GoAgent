@@ -371,11 +371,7 @@ func TestGeneralPurposeDefaultsAndHTTPConsistency(t *testing.T) {
 		t.Fatalf("WithCodingPreset 应加载编程套件与环境段且不含旧品牌:\n%s", cp)
 	}
 
-	// 2. QuickReadOnlyTool / InferTool 使用 Effect，无效选项 panic
-	ro := QuickReadOnlyTool("ping", "ping", func(Context, struct{}) (string, error) { return "pong", nil }, struct{}{})
-	if ro.Def.Effect != EffectReadOnly {
-		t.Fatalf("QuickReadOnlyTool.Effect = %v, want EffectReadOnly", ro.Def.Effect)
-	}
+	// 2. InferTool 默认 ReadOnly 推导 EffectReadOnly，无效选项 panic
 	inf := InferTool("lookup", "lookup", func(context.Context, struct{}) (string, error) { return "ok", nil })
 	if inf.Def.Effect != EffectReadOnly {
 		t.Fatalf("InferTool(ReadOnly).Effect = %v, want EffectReadOnly", inf.Def.Effect)
@@ -393,7 +389,7 @@ func TestGeneralPurposeDefaultsAndHTTPConsistency(t *testing.T) {
 	ask := NewAskUserHandler()
 	app := New(
 		WithProvider(customThinkingProvider{Provider: scripted.New(), levels: []string{"off", "low", "high"}}),
-		WithNamedTools(ro),
+		WithNamedTools(inf),
 	)
 	app.SetAskUserHandler(ask)
 	defer app.Close(context.Background())
@@ -499,9 +495,9 @@ func TestM3_DeferredToolSearchActivation(t *testing.T) {
 		WithProvider(m),
 		WithDeferredTools(1),
 		WithNamedTools(
-			QuickReadOnlyTool("eager_tool", "always loaded", func(Context, struct{}) (string, error) { return "e", nil }, struct{}{}),
-			QuickReadOnlyTool("get_weather", "query city weather forecast", func(Context, struct{}) (string, error) { return "25C", nil }, struct{}{}),
-			QuickReadOnlyTool("send_email", "send email message", func(Context, struct{}) (string, error) { return "sent", nil }, struct{}{}),
+			InferTool("eager_tool", "always loaded", func(context.Context, struct{}) (string, error) { return "e", nil }),
+			InferTool("get_weather", "query city weather forecast", func(context.Context, struct{}) (string, error) { return "25C", nil }),
+			InferTool("send_email", "send email message", func(context.Context, struct{}) (string, error) { return "sent", nil }),
 		),
 	)
 	res, err := app.Execute(context.Background(), "check weather")

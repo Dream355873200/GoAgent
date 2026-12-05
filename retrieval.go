@@ -101,7 +101,7 @@ func NewRetrieveTool(r Retriever) NamedTool {
 				return "（知识库中无相关文档）", nil
 			}
 			return FormatDocuments(docs), nil
-		}, WithConcurrent(), // 只读检索，可并发
+		}, WithEffect(EffectReadOnly), // 只读检索，可并发
 	)
 }
 

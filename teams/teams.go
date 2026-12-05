@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/Dream355873200/GoAgent/agent"
+	"github.com/Dream355873200/GoAgent/executor"
 	"github.com/Dream355873200/GoAgent/internal/loop"
 	"github.com/Dream355873200/GoAgent/permission"
 	"github.com/Dream355873200/GoAgent/provider"
@@ -90,7 +91,7 @@ func Run(ctx context.Context, cfg Config, task string) (string, error) {
 			},
 			// 分派本身没有副作用；成员的每次工具调用各自过检查链。
 			Permission: permission.LevelReadOnly,
-			Concurrent: true,
+			Class:      executor.ClassParallel,
 			ExecuteFn: func(mctx context.Context, input json.RawMessage) (string, error) {
 				var args struct {
 					Task string `json:"task"`
@@ -126,12 +127,15 @@ func runViaRunner(ctx context.Context, cfg Config, m MemberRuntime, label, task 
 	tools := make([]agent.ToolDef, 0, len(m.Tools))
 	for _, t := range m.Tools {
 		tools = append(tools, agent.ToolDef{
-			Name:        t.Name,
-			Description: t.Description,
-			InputSchema: t.InputSchema,
-			Permission:  t.Permission,
-			Serial:      !t.Concurrent,
-			Execute:     t.ExecuteFn,
+			Name:               t.Name,
+			Description:        t.Description,
+			InputSchema:        t.InputSchema,
+			Permission:         t.Permission,
+			Class:              t.Class,
+			MaxResultSizeChars: t.MaxResultSizeChars,
+			InterruptBehavior:  t.InterruptBehavior,
+			Strict:             t.Strict,
+			Execute:            t.ExecuteFn,
 		})
 	}
 	def := agent.Definition{

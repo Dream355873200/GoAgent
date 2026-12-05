@@ -104,7 +104,7 @@ func TestHTTPParallelSessions(t *testing.T) {
 		Description: "记录会话上下文",
 		Input:       struct{}{},
 		Permission:  ReadOnly,
-		Concurrent:  true,
+		Effect:      EffectReadOnly,
 		Execute: func(ctx Context, in struct{}) (string, error) {
 			toolMu.Lock()
 			toolSeen[ctx.SessionID] = ctx.WorkDir

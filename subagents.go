@@ -448,7 +448,7 @@ func (a *App) AgentControlTools() []NamedTool {
 				"不带 agent_id 时列出全部（运行中与最近结束的）。",
 			Input:      agentStatusInput{},
 			Permission: ReadOnly,
-			Concurrent: true,
+			Effect:     EffectReadOnly,
 			Execute: func(ctx Context, in agentStatusInput) (string, error) {
 				var infos []SubagentInfo
 				if in.AgentID != "" {

@@ -28,12 +28,25 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
+// 测试专用 JSON-RPC 线格式类型（供假 MCP 服务器编解码）。
+type wireMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type fakeRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
 // fakeHandle 对一条请求给出结果（nil 结果 = 通知，不回复）。
-func fakeHandle(msg wireMessage) (result any, rpcErr *ResponseError) {
+func fakeHandle(msg wireMessage) (result any, rpcErr *fakeRPCError) {
 	switch msg.Method {
 	case "initialize":
 		return map[string]any{
-			"protocolVersion": ProtocolVersion,
+			"protocolVersion": DefaultProtocolVersion,
 			"serverInfo":      map[string]any{"name": "fake server!", "version": "1"},
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 		}, nil
@@ -60,7 +73,7 @@ func fakeHandle(msg wireMessage) (result any, rpcErr *ResponseError) {
 		}
 		return map[string]any{"isError": true, "content": []any{map[string]any{"type": "text", "text": "boom"}}}, nil
 	}
-	return nil, &ResponseError{Code: -32601, Message: "method not found"}
+	return nil, &fakeRPCError{Code: -32601, Message: "method not found"}
 }
 
 func runFakeStdioServer() {
