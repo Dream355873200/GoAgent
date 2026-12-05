@@ -177,7 +177,7 @@ func (dc *deferredCatalog) searchAndActivate(query string, limit int) string {
 
 // buildDefs 构建当前轮次的工具定义列表：非延迟工具在前（并在最后一个非延迟工具打缓存断点，
 // 保障前缀稳定性），已激活延迟工具追加在后。
-func (dc *deferredCatalog) buildDefs(caps provider.Capabilities) ([]provider.ToolDefinition, int) {
+func (dc *deferredCatalog) buildDefs(caps provider.Capabilities, cacheTTL string) ([]provider.ToolDefinition, int) {
 	dc.mu.Lock()
 	defer dc.mu.Unlock()
 
@@ -187,10 +187,11 @@ func (dc *deferredCatalog) buildDefs(caps provider.Capabilities) ([]provider.Too
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: t.InputSchema,
+			Strict:      t.Strict,
 		})
 	}
 	if caps.SupportsCaching && len(defs) > 0 {
-		defs[len(defs)-1].CacheControl = &provider.CacheControl{Type: "ephemeral"}
+		defs[len(defs)-1].CacheControl = &provider.CacheControl{Type: "ephemeral", TTL: cacheTTL}
 	}
 	for _, name := range dc.activeOrder {
 		t := dc.deferredIdx[name]
@@ -198,6 +199,7 @@ func (dc *deferredCatalog) buildDefs(caps provider.Capabilities) ([]provider.Too
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: t.InputSchema,
+			Strict:      t.Strict,
 		})
 	}
 	return defs, dc.version

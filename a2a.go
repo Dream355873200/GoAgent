@@ -23,9 +23,13 @@ type A2AConfig struct {
 	Skills []a2a.AgentSkill
 }
 
+const a2aMaxRetainedTasks = 500
+
 type a2aTaskRecord struct {
-	task   a2a.Task
-	cancel context.CancelFunc
+	task      a2a.Task
+	cancel    context.CancelFunc
+	updatedAt time.Time
+	terminal  bool
 }
 
 type a2aServer struct {
@@ -155,7 +159,8 @@ func (s *a2aServer) startTask(ctx context.Context, params a2a.MessageSendParams)
 		contextID = newRequestID("ctx")
 	}
 	runCtx, cancel = context.WithCancel(ctx)
-	now := time.Now().UTC().Format(time.RFC3339)
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339)
 	rec := &a2aTaskRecord{
 		task: a2a.Task{
 			Kind:      "task",
@@ -164,12 +169,38 @@ func (s *a2aServer) startTask(ctx context.Context, params a2a.MessageSendParams)
 			Status:    a2a.TaskStatus{State: a2a.TaskStateWorking, Timestamp: now},
 			History:   []a2a.Message{params.Message},
 		},
-		cancel: cancel,
+		cancel:    cancel,
+		updatedAt: nowTime,
 	}
 	s.mu.Lock()
 	s.tasks[taskID] = rec
+	s.pruneTasksLocked()
 	s.mu.Unlock()
 	return taskID, contextID, input, runCtx, cancel, nil
+}
+
+// pruneTasksLocked 限制内存中保留的已完结 A2A 任务数，防止长跑 HTTP 服务内存持续增长。
+func (s *a2aServer) pruneTasksLocked() {
+	if len(s.tasks) <= a2aMaxRetainedTasks {
+		return
+	}
+	for len(s.tasks) > a2aMaxRetainedTasks {
+		var oldestID string
+		var oldestTime time.Time
+		for id, rec := range s.tasks {
+			if rec == nil || !rec.terminal {
+				continue
+			}
+			if oldestID == "" || rec.updatedAt.Before(oldestTime) {
+				oldestID = id
+				oldestTime = rec.updatedAt
+			}
+		}
+		if oldestID == "" {
+			return // 全部都在运行中，不淘汰活跃任务
+		}
+		delete(s.tasks, oldestID)
+	}
 }
 
 func (s *a2aServer) runEvents(ctx context.Context, contextID, input string) <-chan Event {
@@ -180,13 +211,21 @@ func (s *a2aServer) runEvents(ctx context.Context, contextID, input string) <-ch
 }
 
 func (s *a2aServer) finishTask(taskID string, state a2a.TaskState, finalText, errMsg string) a2a.Task {
-	now := time.Now().UTC().Format(time.RFC3339)
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec := s.tasks[taskID]
 	if rec == nil {
 		return a2a.Task{Kind: "task", ID: taskID, Status: a2a.TaskStatus{State: state, Timestamp: now}}
 	}
+	// 已经进入终态（例如 tasks/cancel 已将任务标为 canceled）时保留原终态，避免并发竞态覆盖。
+	if rec.terminal {
+		return rec.task
+	}
+	rec.terminal = true
+	rec.updatedAt = nowTime
+	rec.cancel = nil
 	rec.task.Status = a2a.TaskStatus{State: state, Timestamp: now}
 	if errMsg != "" {
 		rec.task.Status.Message = &a2a.Message{
@@ -206,6 +245,7 @@ func (s *a2aServer) finishTask(taskID string, state a2a.TaskState, finalText, er
 			Parts:      []a2a.Part{{Kind: "text", Text: finalText}},
 		}}
 	}
+	s.pruneTasksLocked()
 	return rec.task
 }
 
@@ -350,13 +390,17 @@ func (s *a2aServer) handleCancel(w http.ResponseWriter, req a2a.RPCRequest) {
 	}
 	s.mu.Lock()
 	rec := s.tasks[params.ID]
+	var cancelFn context.CancelFunc
+	if rec != nil {
+		cancelFn = rec.cancel
+	}
 	s.mu.Unlock()
 	if rec == nil {
 		writeA2AJSON(w, a2a.RPCResponse{JSONRPC: "2.0", ID: req.ID, Error: &a2a.RPCError{Code: -32001, Message: "任务不存在"}})
 		return
 	}
-	if rec.cancel != nil {
-		rec.cancel()
+	if cancelFn != nil {
+		cancelFn()
 	}
 	task := s.finishTask(params.ID, a2a.TaskStateCanceled, "", "任务已取消")
 	writeA2AJSON(w, a2a.RPCResponse{JSONRPC: "2.0", ID: req.ID, Result: task})

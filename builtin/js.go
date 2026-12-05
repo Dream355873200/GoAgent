@@ -46,6 +46,12 @@ const runJSTimeoutDefault = 10_000
 // runJSMaxTimeout 单次执行允许的最大超时（输入值再大也被压到这）。
 const runJSMaxTimeout = 300_000
 
+// runJSMaxCallStack / runJSMaxConsoleBytes 防止恶意或错误脚本因无限递归或海量 console.log 打爆内存。
+const (
+	runJSMaxCallStack    = 256
+	runJSMaxConsoleBytes = 256 * 1024
+)
+
 // RunJSTool 返回 JS 沙箱执行工具定义。
 func RunJSTool() goagent.ToolDef {
 	return goagent.ToolDef{
@@ -86,15 +92,17 @@ func executeRunJS(ctx goagent.Context, in RunJSInput) (string, error) {
 	}
 
 	vm := goja.New()
+	vm.SetMaxCallStackSize(runJSMaxCallStack)
 
-	// console 捕获：收集到 slice，随结果一起返回（替代 stdout——沙箱里没有标准流概念）。
+	// console 捕获：收集到 slice 并限制累计字节上限（防脚本循环 console.log 打爆内存）。
 	var consoleLogs []string
+	var consoleBytes int
 	_ = vm.Set("console", map[string]func(goja.FunctionCall) goja.Value{
-		"log":   consoleSink(&consoleLogs),
-		"warn":  consoleSink(&consoleLogs),
-		"error": consoleSink(&consoleLogs),
-		"info":  consoleSink(&consoleLogs),
-		"debug": consoleSink(&consoleLogs),
+		"log":   consoleSink(vm, &consoleLogs, &consoleBytes),
+		"warn":  consoleSink(vm, &consoleLogs, &consoleBytes),
+		"error": consoleSink(vm, &consoleLogs, &consoleBytes),
+		"info":  consoleSink(vm, &consoleLogs, &consoleBytes),
+		"debug": consoleSink(vm, &consoleLogs, &consoleBytes),
 	})
 
 	// 能力注入：仅当沙箱会话在场。注入的 host 函数全部经 sb.ResolvePath
@@ -179,14 +187,20 @@ func formatJSError(err error, interruptReason string) error {
 	return fmt.Errorf("JS 执行失败: %w", err)
 }
 
-// consoleSink 构造捕获到 slice 的 console.* 函数。
-func consoleSink(sink *[]string) func(goja.FunctionCall) goja.Value {
+// consoleSink 构造捕获到 slice 的 console.* 函数，并在超过输出字节上限时强制中断脚本防 OOM。
+func consoleSink(vm *goja.Runtime, sink *[]string, totalBytes *int) func(goja.FunctionCall) goja.Value {
 	return func(fc goja.FunctionCall) goja.Value {
 		parts := make([]string, 0, len(fc.Arguments))
 		for _, arg := range fc.Arguments {
 			parts = append(parts, jsValueToString(arg))
 		}
-		*sink = append(*sink, strings.Join(parts, " "))
+		line := strings.Join(parts, " ")
+		*totalBytes += len(line) + 1
+		if *totalBytes > runJSMaxConsoleBytes {
+			vm.Interrupt(fmt.Sprintf("console 输出超过上限（%d 字节），脚本被强制终止", runJSMaxConsoleBytes))
+			return goja.Undefined()
+		}
+		*sink = append(*sink, line)
 		return goja.Undefined()
 	}
 }

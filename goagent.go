@@ -39,6 +39,7 @@ import (
 	"github.com/Dream355873200/GoAgent/executor"
 	"github.com/Dream355873200/GoAgent/hooks"
 	"github.com/Dream355873200/GoAgent/internal/loop"
+	"github.com/Dream355873200/GoAgent/internal/safename"
 	"github.com/Dream355873200/GoAgent/mcp"
 	"github.com/Dream355873200/GoAgent/memory"
 	"github.com/Dream355873200/GoAgent/message"
@@ -1059,6 +1060,12 @@ func (a *App) Close(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		a.mu.RLock()
+		mgr := a.config.sessionManager
+		a.mu.RUnlock()
+		if mgr != nil {
+			_ = mgr.Close()
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1324,7 +1331,30 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 	defer rt.enterRun()()
 	rt.agents.configure(cfg.maxSubagents, cfg.subagentStream, cfg.steering)
 
-	// 1. Compaction Manager（对齐 Claude Code 流程）。按会话常驻：自动摘要的
+	// 1. 先解析工作目录与沙箱：Compaction 的默认 ArtifactDir 与 System Prompt 均依赖最终 workDir。
+	workDir := cfg.resolveSessionWorkDir(sessionID)
+
+	// 沙箱：WithSandbox 配置时每次 run 创建独立会话（Enter 失败发错误事件
+	// 干净返回，防 BaseDir 配错崩宿主）。沙箱根非空时覆盖会话工作目录——
+	// 内置工具（Bash/文件读写/git）全部落到沙箱内。见 sandbox.go 优先级规则。
+	if cfg.sandbox != nil {
+		sbSess, err := cfg.sandbox.Enter(ctx, sessionID, cfg.sandboxPolicy)
+		if err != nil {
+			sendEvent(ctx, out, Event{Type: EventError, Error: fmt.Errorf("goagent: 沙箱初始化失败: %w", err)})
+			return
+		}
+		defer func() {
+			if err := sbSess.Close(); err != nil {
+				a.logger.Warn("sandbox: 关闭沙箱会话失败", "error", err)
+			}
+		}()
+		ctx = WithSandboxSession(ctx, sbSess)
+		if r := sbSess.Root(); r != "" {
+			workDir = r
+		}
+	}
+
+	// Compaction Manager（对齐 Claude Code 流程）。按会话常驻：自动摘要的
 	// 熔断状态需要跨运行保留，按运行新建会让熔断每条用户消息都被重置。
 	// 提示词目录按会话解析：压缩 / YOLO 分类与系统提示词同一档位，缺文件
 	// 各自回退嵌入默认值——提示词组可只覆盖其中几段。
@@ -1339,6 +1369,8 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 	}
 	if compCfg.ArtifactDir == "-" {
 		compCfg.ArtifactDir = ""
+	} else if compCfg.ArtifactDir == "" && workDir != "" && !ephemeralSession(sessionID) && safename.Check("sessionID", sessionID) == nil {
+		compCfg.ArtifactDir = a.stateDirJoin(workDir, "artifacts", sessionID)
 	}
 	if promptDir != "" {
 		compCfg.PromptFile = filepath.Join(promptDir, prompts.Compact)
@@ -1390,33 +1422,6 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 		sessMem = rt.sessionMemory(prov, smCfg)
 	}
 
-	// 提取 SessionID 已上移到 run 入口（会话级 resolver 依赖）。
-
-	// 会话工作目录由 WithSessionWorkDir / WithSessionResolver 解析提供——单进程多会话
-	// 各自扎根不同目录（Bash 的 cmd.Dir、相对路径解析均以此为基准），
-	// 未配置时为空 = 沿用进程 cwd（旧行为）。
-	workDir := cfg.resolveSessionWorkDir(sessionID)
-
-	// 沙箱：WithSandbox 配置时每次 run 创建独立会话（Enter 失败发错误事件
-	// 干净返回，防 BaseDir 配错崩宿主）。沙箱根非空时覆盖会话工作目录——
-	// 内置工具（Bash/文件读写/git）全部落到沙箱内。见 sandbox.go 优先级规则。
-	if cfg.sandbox != nil {
-		sbSess, err := cfg.sandbox.Enter(ctx, sessionID, cfg.sandboxPolicy)
-		if err != nil {
-			sendEvent(ctx, out, Event{Type: EventError, Error: fmt.Errorf("goagent: 沙箱初始化失败: %w", err)})
-			return
-		}
-		defer func() {
-			if err := sbSess.Close(); err != nil {
-				a.logger.Warn("sandbox: 关闭沙箱会话失败", "error", err)
-			}
-		}()
-		ctx = WithSandboxSession(ctx, sbSess)
-		if r := sbSess.Root(); r != "" {
-			workDir = r
-		}
-	}
-
 	// 7. 动态 System Prompt 组装。必须在 workDir 定型之后——环境信息段
 	// 要告知模型当前工作目录（见 buildSystemPrompt）。
 	systemPrompt := a.buildSystemPrompt(cfg, memMgr, workDir, sessionID)
@@ -1454,6 +1459,7 @@ func (a *App) run(ctx context.Context, input string, sess *session.Session, out 
 		Compaction:   compMgr,
 
 		ReasoningEffort: cfg.thinkingEffort,
+		PromptCacheTTL:  cfg.promptCacheTTL,
 		Permission:      permGate,
 		// Memory 不下传：memMgr 的上下文段已由 buildSystemPrompt 组装进
 		// systemPrompt，循环再追加一遍会让项目上下文重复出现。

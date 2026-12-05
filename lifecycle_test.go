@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -514,4 +515,101 @@ func TestM3_DeferredToolSearchActivation(t *testing.T) {
 		t.Fatalf("第 2 轮应在前缀不变的前提下追加激活的 get_weather, got %v", turn2Tools)
 	}
 	m.AssertDone(t)
+}
+
+type cachingScripted struct {
+	*scripted.Model
+}
+
+func (c cachingScripted) Capabilities() provider.Capabilities {
+	caps := c.Model.Capabilities()
+	caps.SupportsCaching = true
+	return caps
+}
+
+// TestAuditFixes_CacheTTLStrictArtifactAndClose 验证审计修复项：
+//  1. WithPromptCacheTTL("1h") 与 ToolDef.Strict=true 透传到 Provider 请求；
+//  2. 默认 Compaction ArtifactDir 自动落盘至 <workDir>/<stateDir>/artifacts/<sessionID>；
+//  3. App.Close 级联关闭实现 io.Closer 的 SessionStore（如 SQLiteStore）。
+func TestAuditFixes_CacheTTLStrictArtifactAndClose(t *testing.T) {
+	workDir := t.TempDir()
+	dbPath := filepath.Join(workDir, "sessions.db")
+	sqlStore, err := session.NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr := session.NewManager(sqlStore)
+
+	var gotSysTTL, gotToolTTL string
+	var gotStrict bool
+	var gotToolResult string
+	m := scripted.New(
+		scripted.Tools(scripted.ToolCall{ID: "t1", Name: "big_tool", Input: map[string]any{}}).Expect(func(r *provider.Request) error {
+			if len(r.SystemBlocks) > 0 && r.SystemBlocks[0].CacheControl != nil {
+				gotSysTTL = r.SystemBlocks[0].CacheControl.TTL
+			}
+			for _, td := range r.Tools {
+				if td.Name == "big_tool" {
+					gotStrict = td.Strict
+					if td.CacheControl != nil {
+						gotToolTTL = td.CacheControl.TTL
+					}
+				}
+			}
+			return nil
+		}),
+		scripted.Text("done").Expect(func(r *provider.Request) error {
+			for _, msg := range r.Messages {
+				for _, b := range msg.Content {
+					if b.Type == "tool_result" && b.ForToolUseID == "t1" {
+						gotToolResult = b.Text
+					}
+				}
+			}
+			return nil
+		}),
+	)
+	app := New(
+		WithProvider(cachingScripted{m}),
+		WithSessionManager(mgr),
+		WithSessionWorkDir(func(string) string { return workDir }),
+		WithPromptCacheTTL("1h"),
+		WithCompaction(CompactionConfig{MaxResultSize: 4000}),
+	)
+	app.Tool("big_tool", ToolDef{
+		Description: "returns oversized text",
+		Input:       struct{}{},
+		Permission:  ReadOnly,
+		Strict:      true,
+		Execute: func(Context, struct{}) (string, error) {
+			return strings.Repeat("abcdefghij", 600), nil // 6000 > MaxResultSize(4000)
+		},
+	})
+
+	for ev := range app.RunSession(context.Background(), "sess-audit", "go") {
+		if ev.Type == EventError {
+			t.Fatalf("运行出错: %v", ev.Error)
+		}
+	}
+	m.AssertDone(t)
+
+	if gotSysTTL != "1h" || gotToolTTL != "1h" || !gotStrict {
+		t.Fatalf("PromptCacheTTL/Strict 透传失败: sysTTL=%q toolTTL=%q strict=%v", gotSysTTL, gotToolTTL, gotStrict)
+	}
+	if !strings.Contains(gotToolResult, "[超大工具结果已落盘") {
+		t.Fatalf("默认 ArtifactDir 应将超大结果落盘并替换为引用，实际: %q", gotToolResult[:min(120, len(gotToolResult))])
+	}
+	artDir := filepath.Join(workDir, app.StateDir(), "artifacts", "sess-audit")
+	entries, err := os.ReadDir(artDir)
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("落盘目录 %s 应包含 artifact 文件: err=%v entries=%v", artDir, err, entries)
+	}
+
+	// App.Close 应级联关闭 SQLiteStore，使临时目录在 Windows 上也能干净删除。
+	if err := app.Close(context.Background()); err != nil {
+		t.Fatalf("App.Close 失败: %v", err)
+	}
+	if _, err := sqlStore.List(context.Background()); err == nil {
+		t.Fatal("App.Close 后 SQLiteStore 应已关闭，List 应返回错误")
+	}
 }

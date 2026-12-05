@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	"github.com/Dream355873200/GoAgent/message"
@@ -206,6 +207,17 @@ func (m *Manager) Rewind(ctx context.Context, sessionID, toMessageUID string) er
 		return ErrBranchUnsupported
 	}
 	return bs.Rewind(ctx, sessionID, toMessageUID)
+}
+
+// Close 关闭底层存储后端（如 SQLiteStore 实现 io.Closer 时释放文件句柄与 WAL）。
+func (m *Manager) Close() error {
+	if m == nil || m.store == nil {
+		return nil
+	}
+	if closer, ok := m.store.(io.Closer); ok {
+		return closer.Close()
+	}
+	return nil
 }
 
 // Store 返回底层 SessionStore（供高级用户使用）。

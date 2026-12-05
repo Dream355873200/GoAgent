@@ -277,76 +277,76 @@ func (m *Manager) Tracking() AutoCompactTracking {
 	return m.tracking
 }
 
-	// Apply 按顺序在消息上运行启用的压缩层。
-	// 返回处理后的消息和所有层释放的总 token 数。
-	func (m *Manager) Apply(ctx context.Context, messages []message.Message, contextWindow int) ([]message.Message, int) {
-		totalFreed := 0
-		var freed int
+// Apply 按顺序在消息上运行启用的压缩层。
+// 返回处理后的消息和所有层释放的总 token 数。
+func (m *Manager) Apply(ctx context.Context, messages []message.Message, contextWindow int) ([]message.Message, int) {
+	totalFreed := 0
+	var freed int
 
-		threshold := int(float64(contextWindow) * m.config.AutoCompactThreshold)
-		cachePreserving := !m.config.DisableCachePreserving
-		// 缓存友好模式：未达压缩阈值时不动早期图片与已消费工具结果，保持前缀字节级稳定以命中 KV Cache。
-		atCompactBoundary := !cachePreserving || estimateMessagesTokens(messages) > threshold
+	threshold := int(float64(contextWindow) * m.config.AutoCompactThreshold)
+	cachePreserving := !m.config.DisableCachePreserving
+	// 缓存友好模式：未达压缩阈值时不动早期图片与已消费工具结果，保持前缀字节级稳定以命中 KV Cache。
+	atCompactBoundary := !cachePreserving || estimateMessagesTokens(messages) > threshold
 
-		// Layer 0: Budget — 超大工具结果落盘（ArtifactDir 非空）或安全截断。
-		if m.enabledLayers[LayerBudget] {
-			messages, freed = m.budget.apply(messages, atCompactBoundary)
-			totalFreed += freed
+	// Layer 0: Budget — 超大工具结果落盘（ArtifactDir 非空）或安全截断。
+	if m.enabledLayers[LayerBudget] {
+		messages, freed = m.budget.apply(messages, atCompactBoundary)
+		totalFreed += freed
+	}
+
+	// Layer 2: Micro — 超长工具结果保护；缓存友好模式下仅在接近压缩边界（或关闭 L4 时）
+	// 执行历史剥离，避免 50%-80% 区间每轮改写早期消息击穿 KV Cache。
+	if m.enabledLayers[LayerMicro] {
+		stripThreshold := m.config.MicroStripThreshold
+		if cachePreserving && m.enabledLayers[LayerAuto] && !m.CircuitBreakerTripped() && !atCompactBoundary {
+			stripThreshold = -1
 		}
+		messages, freed = m.micro.apply(messages, contextWindow, stripThreshold, atCompactBoundary)
+		totalFreed += freed
+	}
 
-		// Layer 2: Micro — 超长工具结果保护；缓存友好模式下仅在接近压缩边界（或关闭 L4 时）
-		// 执行历史剥离，避免 50%-80% 区间每轮改写早期消息击穿 KV Cache。
-		if m.enabledLayers[LayerMicro] {
-			stripThreshold := m.config.MicroStripThreshold
-			if cachePreserving && m.enabledLayers[LayerAuto] && !m.CircuitBreakerTripped() && !atCompactBoundary {
-				stripThreshold = -1
+	// Layer 4: Auto — AI 辅助压缩，主路径：估算占用达到阈值且熔断未触发
+	// 时，直接调模型做语义摘要（上下文质量优于确定性截断/折叠）。
+	summaryOK := false
+	if !m.enabledLayers[LayerAuto] || m.CircuitBreakerTripped() {
+		// 未启用 L4 或熔断已触发：直接走确定性兜底。
+	} else if currentTokens := estimateMessagesTokens(messages); currentTokens <= threshold {
+		summaryOK = true // 未达压缩阈值：本轮无需任何压缩
+	} else {
+		compacted, err := m.auto.apply(ctx, messages, contextWindow)
+		if err == nil {
+			compacted = m.injectPostCompactReminders(ctx, compacted)
+			after := estimateMessagesTokens(compacted)
+			freed = currentTokens - after
+			if freed > 0 {
+				totalFreed += freed
 			}
-			messages, freed = m.micro.apply(messages, contextWindow, stripThreshold, atCompactBoundary)
-			totalFreed += freed
-		}
-
-		// Layer 4: Auto — AI 辅助压缩，主路径：估算占用达到阈值且熔断未触发
-		// 时，直接调模型做语义摘要（上下文质量优于确定性截断/折叠）。
-		summaryOK := false
-		if !m.enabledLayers[LayerAuto] || m.CircuitBreakerTripped() {
-			// 未启用 L4 或熔断已触发：直接走确定性兜底。
-		} else if currentTokens := estimateMessagesTokens(messages); currentTokens <= threshold {
-			summaryOK = true // 未达压缩阈值：本轮无需任何压缩
+			messages = compacted
+			// 摘要（含压缩后重注入提醒）后仍超过阈值视为失败，由熔断器止损。
+			afterOK := after <= threshold
+			m.RecordAutocompactResult(afterOK, m.tracking.LastCompactedTurn+m.tracking.TurnsSinceCompact+1)
+			summaryOK = afterOK
 		} else {
-			compacted, err := m.auto.apply(ctx, messages, contextWindow)
-			if err == nil {
-				compacted = m.injectPostCompactReminders(ctx, compacted)
-				after := estimateMessagesTokens(compacted)
-				freed = currentTokens - after
-				if freed > 0 {
-					totalFreed += freed
-				}
-				messages = compacted
-				// 摘要（含压缩后重注入提醒）后仍超过阈值视为失败，由熔断器止损。
-				afterOK := after <= threshold
-				m.RecordAutocompactResult(afterOK, m.tracking.LastCompactedTurn+m.tracking.TurnsSinceCompact+1)
-				summaryOK = afterOK
-			} else {
-				m.RecordAutocompactResult(false, m.tracking.LastCompactedTurn+m.tracking.TurnsSinceCompact+1)
-			}
+			m.RecordAutocompactResult(false, m.tracking.LastCompactedTurn+m.tracking.TurnsSinceCompact+1)
 		}
-		if summaryOK {
-			return messages, totalFreed
-		}
-
-		// Layer 1 + Layer 3: 确定性截断/折叠——降级为兜底：仅在未启用 L4、
-		// 摘要调用失败、或熔断已触发（模型路径当前不可用）时执行。
-		if m.enabledLayers[LayerSnip] {
-			messages, freed = m.snip.apply(messages, contextWindow)
-			totalFreed += freed
-		}
-		if m.enabledLayers[LayerCollapse] {
-			messages, freed = m.collapse.apply(messages, contextWindow)
-			totalFreed += freed
-		}
-
+	}
+	if summaryOK {
 		return messages, totalFreed
 	}
+
+	// Layer 1 + Layer 3: 确定性截断/折叠——降级为兜底：仅在未启用 L4、
+	// 摘要调用失败、或熔断已触发（模型路径当前不可用）时执行。
+	if m.enabledLayers[LayerSnip] {
+		messages, freed = m.snip.apply(messages, contextWindow)
+		totalFreed += freed
+	}
+	if m.enabledLayers[LayerCollapse] {
+		messages, freed = m.collapse.apply(messages, contextWindow)
+		totalFreed += freed
+	}
+
+	return messages, totalFreed
+}
 
 // HandleOverflow 尝试从 413 prompt-too-long 错误中恢复。
 // 返回恢复后的消息和恢复是否成功。

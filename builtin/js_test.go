@@ -221,6 +221,15 @@ func TestRunJSResultTruncation(t *testing.T) {
 	if len(out) < 200_000 {
 		t.Fatalf("执行器自身不应截断（框架层负责）: %d", len(out))
 	}
+
+	// 无限递归应触发调用栈上限错误而非崩溃
+	if _, err := exec(plainCtx(), RunJSInput{Code: `function f(){ return f(); } return f();`}); err == nil {
+		t.Fatal("无限递归应返回栈溢出错误")
+	}
+	// 海量 console.log 应触发输出字节上限中断防 OOM
+	if _, err := exec(plainCtx(), RunJSInput{Code: `var s = "x".repeat(4096); for (var i = 0; i < 200; i++) console.log(s); return "ok";`}); err == nil || !strings.Contains(err.Error(), "console 输出超过上限") {
+		t.Fatalf("海量 console.log 应被上限中断，got: %v", err)
+	}
 }
 
 // 定时器用后即停：超时未触发的 timer 不泄漏（timer.Stop 由 defer 保证，

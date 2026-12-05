@@ -141,6 +141,10 @@ type ToolDef struct {
 	// 初始请求不发送完整入参 schema，模型通过内置 tool_search 按需检索并激活，
 	// 适合接入大量 MCP 工具时大幅节省上下文 token。
 	Deferred bool
+
+	// Strict 为 true 时在支持严格 JSON Schema 校验的 Provider（Anthropic / OpenAI）上
+	// 下发 strict: true，保证模型输出的工具入参严格符合 Schema。
+	Strict bool
 }
 
 // toLoopEntry 将公开 ToolDef 统一转换为 internal/loop.ToolEntry，确保主循环、
@@ -159,6 +163,7 @@ func toLoopEntry(name string, def ToolDef, inputSchema any) loop.ToolEntry {
 		MaxResultSizeChars: def.MaxResultSizeChars,
 		InterruptBehavior:  def.InterruptMode,
 		Deferred:           def.Deferred,
+		Strict:             def.Strict,
 		ExecuteFn: func(ctx context.Context, input json.RawMessage) (string, error) {
 			return def.call(ctx, input)
 		},

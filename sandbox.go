@@ -21,8 +21,8 @@ import (
 //
 // 强度阶梯（Tier）：
 //   Tier 0  无沙箱（默认，零开销）        —— 不配置即此，行为与历史版本一致
-//   Tier 1  DirSandbox / WorktreeSandbox  —— 进程内路径前缀强制 + 工作副本
-//   Tier 2  Docker / OS 级（未实现）      —— ExecSession 接口已预留
+//   Tier 1  DirSandbox / WorktreeSandbox  —— Go 1.25 os.Root 内核级防穿透 + 工作副本
+//   Tier 2  ContainerSandbox（Docker/Podman）—— ExecSession 路由至隔离容器（网络/环境/只读根）
 //   Tier 3  WASM / wazero（未实现）       —— 能力模型，L4 代码执行的地基
 //
 // Tier 1 防意外不防恶意：进程内前缀检查挡不住工具代码里的一句 os.Remove。

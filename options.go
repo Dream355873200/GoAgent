@@ -67,9 +67,10 @@ type promptConfig struct {
 	systemPrompt        string
 	promptDir           string
 	projectContextFiles []string
-	enableGitStatus     bool  // 是否在 system prompt 中注入 Git 状态（默认不启用）
-	codingPrompt        bool  // WithCodingPreset 启用完整软件工程提示词套件
-	envInfo             *bool // nil=自动（有工作目录/编程预设/内置文件或Shell工具时注入）；显式 true/false 强制开关
+	enableGitStatus     bool   // 是否在 system prompt 中注入 Git 状态（默认不启用）
+	codingPrompt        bool   // WithCodingPreset 启用完整软件工程提示词套件
+	envInfo             *bool  // nil=自动（有工作目录/编程预设/内置文件或Shell工具时注入）；显式 true/false 强制开关
+	promptCacheTTL      string // 可选 Prompt Cache TTL（Anthropic 支持 "5m" 或 "1h"；空为服务端默认）
 }
 
 type limitConfig struct {
@@ -470,6 +471,14 @@ func WithSessionResolver(fn func(sessionID string) SessionProfile) Option {
 func WithDeferredTools(threshold int) Option {
 	return optionFunc(func(c *appConfig) {
 		c.deferredThreshold = threshold
+	})
+}
+
+// WithPromptCacheTTL 设置支持 Prompt Caching 的 Provider 的缓存生存时间（如 Anthropic 的 "5m" 或 "1h"）。
+// 为空时使用服务端默认 TTL（5 分钟）。
+func WithPromptCacheTTL(ttl string) Option {
+	return optionFunc(func(c *appConfig) {
+		c.promptCacheTTL = ttl
 	})
 }
 

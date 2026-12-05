@@ -42,6 +42,7 @@ type Config struct {
 	SystemPrompt    string
 	MaxTurns        int    // <=0 时取 DefaultMaxTurns
 	ReasoningEffort string // 思考强度档位（off/low/medium/high；空 = 不干预），随每次模型请求下发
+	PromptCacheTTL  string // 可选 Prompt Cache TTL（如 Anthropic "5m"/"1h"；空为服务端默认）
 	Compaction      *compaction.Manager
 	Permission      *permission.Gate
 	Memory          *memory.Manager
@@ -146,6 +147,8 @@ type ToolEntry struct {
 	MaxResultSizeChars int
 	// Deferred 延迟加载标记：true 时初始请求不下发完整 schema，经内置 tool_search 激活后下发。
 	Deferred bool
+	// Strict 为 true 时在支持严格校验的 Provider（Anthropic / OpenAI）上下发 strict: true。
+	Strict bool
 }
 
 // Middleware 是循环内部的中间件接口。
@@ -554,9 +557,9 @@ func (l *Loop) run(ctx context.Context, input string, out chan<- Event) {
 	toolDefsVer := -1
 	rebuildTools := func(c provider.Capabilities) {
 		if l.deferred != nil {
-			toolDefs, toolDefsVer = l.deferred.buildDefs(c)
+			toolDefs, toolDefsVer = l.deferred.buildDefs(c, l.cfg.PromptCacheTTL)
 		} else {
-			toolDefs = buildToolDefs(l.cfg.Tools, c)
+			toolDefs = buildToolDefs(l.cfg.Tools, c, l.cfg.PromptCacheTTL)
 		}
 	}
 	rebuildTools(activeProvider.Capabilities())
@@ -683,7 +686,7 @@ mainLoop:
 		if caps.SupportsCaching {
 			req.SystemBlocks = []provider.SystemBlock{{
 				Text:         systemPrompt,
-				CacheControl: &provider.CacheControl{Type: "ephemeral"},
+				CacheControl: &provider.CacheControl{Type: "ephemeral", TTL: l.cfg.PromptCacheTTL},
 			}}
 		}
 
@@ -724,17 +727,17 @@ mainLoop:
 			// 以下每条路径（换后备、压缩后重试、中断、报错）都结束了这次请求。
 			l.llmFailed(ctx, llmInfo, err)
 
-				// 处理过载 → 后备。切换后按后备模型能力重建 toolDefs（如 CacheControl 差异）。
-				var overloadErr *provider.OverloadError
-				if errors.As(err, &overloadErr) && l.cfg.Fallback != nil && !state.usingFallback {
-					activeProvider = l.cfg.Fallback
-					state.usingFallback = true
-					rebuildTools(activeProvider.Capabilities())
-					l.logWarn("主模型过载，切换到后备模型 %s · turn=%d",
-						activeProvider.Capabilities().ModelID, state.turnCount+1)
-					out <- Event{Type: EvtProgress, Text: "主模型过载，切换到后备模型"}
-					continue
-				}
+			// 处理过载 → 后备。切换后按后备模型能力重建 toolDefs（如 CacheControl 差异）。
+			var overloadErr *provider.OverloadError
+			if errors.As(err, &overloadErr) && l.cfg.Fallback != nil && !state.usingFallback {
+				activeProvider = l.cfg.Fallback
+				state.usingFallback = true
+				rebuildTools(activeProvider.Capabilities())
+				l.logWarn("主模型过载，切换到后备模型 %s · turn=%d",
+					activeProvider.Capabilities().ModelID, state.turnCount+1)
+				out <- Event{Type: EvtProgress, Text: "主模型过载，切换到后备模型"}
+				continue
+			}
 			// 处理 prompt 过长 → 响应式压缩。
 			if l.tryReactiveCompact(ctx, state, err, contextWindow) {
 				continue
@@ -1085,7 +1088,7 @@ mainLoop:
 
 // buildToolDefs 把注册的工具转成请求里的工具定义。支持缓存时给最后一个
 // 工具打 cache_control（Anthropic 缓存从头到该标记为止的前缀）。
-func buildToolDefs(tools []ToolEntry, caps provider.Capabilities) []provider.ToolDefinition {
+func buildToolDefs(tools []ToolEntry, caps provider.Capabilities, cacheTTL string) []provider.ToolDefinition {
 	if len(tools) == 0 {
 		return nil
 	}
@@ -1095,10 +1098,11 @@ func buildToolDefs(tools []ToolEntry, caps provider.Capabilities) []provider.Too
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: t.InputSchema,
+			Strict:      t.Strict,
 		})
 	}
 	if caps.SupportsCaching {
-		defs[len(defs)-1].CacheControl = &provider.CacheControl{Type: "ephemeral"}
+		defs[len(defs)-1].CacheControl = &provider.CacheControl{Type: "ephemeral", TTL: cacheTTL}
 	}
 	return defs
 }
