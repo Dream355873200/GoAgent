@@ -19,6 +19,7 @@ import (
 	"github.com/Dream355873200/GoAgent/provider"
 	"github.com/Dream355873200/GoAgent/provider/scripted"
 	"github.com/Dream355873200/GoAgent/session"
+	"github.com/Dream355873200/GoAgent/session/sqlitestore"
 	"github.com/Dream355873200/GoAgent/statedir"
 	"github.com/Dream355873200/GoAgent/task"
 )
@@ -530,7 +531,7 @@ func (c cachingScripted) Capabilities() provider.Capabilities {
 func TestAuditFixes_CacheTTLStrictArtifactAndClose(t *testing.T) {
 	workDir := t.TempDir()
 	dbPath := filepath.Join(workDir, "sessions.db")
-	sqlStore, err := session.NewSQLiteStore(dbPath)
+	sqlStore, err := sqlitestore.New(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

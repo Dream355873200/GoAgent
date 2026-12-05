@@ -1,4 +1,8 @@
-package session
+// Package sqlitestore 提供基于纯 Go modernc.org/sqlite 的持久化 SessionStore 实现（零 CGO）。
+//
+// 作为独立可选子包提供，避免未启用内置 SQLite 会话存储的宿主因 init() 注册
+// database/sql "sqlite" 驱动而与 glebarez/sqlite 等其他 SQLite 驱动冲突。
+package sqlitestore
 
 import (
 	"context"
@@ -9,36 +13,57 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 
 	"github.com/Dream355873200/GoAgent/message"
+	"github.com/Dream355873200/GoAgent/session"
 )
 
-// SQLiteStore 基于纯 Go modernc.org/sqlite 的持久化 SessionStore 实现（零 CGO）。
+// Store 基于纯 Go modernc.org/sqlite 的持久化 SessionStore 实现（零 CGO）。
 // 支持 WAL 并发读、O(1) 摘要列表查询、事务级 Fork/Rewind 与持久化 Checkpoint。
-type SQLiteStore struct {
-	db *sql.DB
+type Store struct {
+	db      *sql.DB
+	ownsDB  bool
 }
 
-// NewSQLiteStore 打开或创建 SQLite 会话存储（支持文件路径或 ":memory:"）。
-func NewSQLiteStore(dsn string) (*SQLiteStore, error) {
+// New 打开或创建 SQLite 会话存储（支持文件路径或 ":memory:"）。
+func New(dsn string) (*Store, error) {
 	if dsn == "" {
-		return nil, fmt.Errorf("session: SQLite dsn 不能为空")
+		return nil, fmt.Errorf("session/sqlitestore: dsn 不能为空")
 	}
 	if dsn != ":memory:" && !strings.HasPrefix(dsn, "file:") {
 		if dir := filepath.Dir(dsn); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return nil, fmt.Errorf("session: 创建 SQLite 目录失败: %w", err)
+				return nil, fmt.Errorf("session/sqlitestore: 创建目录失败: %w", err)
 			}
 		}
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
-		return nil, fmt.Errorf("session: 打开 SQLite 失败: %w", err)
+		return nil, fmt.Errorf("session/sqlitestore: 打开 SQLite 失败: %w", err)
 	}
 	// 单写连接避免 SQLITE_BUSY，同时开启 WAL 与 busy_timeout 保障并发安全。
 	db.SetMaxOpenConns(1)
+	s, err := initStore(db, true)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// NewWithDB 在宿主已有的 *sql.DB（SQLite 连接）上初始化会话表并返回 Store。
+// Close() 不会关闭宿主传入的 db。
+func NewWithDB(db *sql.DB) (*Store, error) {
+	if db == nil {
+		return nil, fmt.Errorf("session/sqlitestore: db 不能为空")
+	}
+	return initStore(db, false)
+}
+
+func initStore(db *sql.DB, ownsDB bool) (*Store, error) {
 	if _, err := db.Exec(`
 		PRAGMA journal_mode = WAL;
 		PRAGMA foreign_keys = ON;
@@ -68,28 +93,27 @@ func NewSQLiteStore(dsn string) (*SQLiteStore, error) {
 		CREATE INDEX IF NOT EXISTS idx_session_messages_sid_seq ON session_messages(session_id, seq);
 		CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
 	`); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("session: 初始化 SQLite 表结构失败: %w", err)
+		return nil, fmt.Errorf("session/sqlitestore: 初始化表结构失败: %w", err)
 	}
-	return &SQLiteStore{db: db}, nil
+	return &Store{db: db, ownsDB: ownsDB}, nil
 }
 
-// Close 关闭底层数据库连接。
-func (s *SQLiteStore) Close() error {
-	if s == nil || s.db == nil {
+// Close 关闭底层数据库连接（通过 NewWithDB 创建时不关闭宿主连接）。
+func (s *Store) Close() error {
+	if s == nil || s.db == nil || !s.ownsDB {
 		return nil
 	}
 	return s.db.Close()
 }
 
 var (
-	_ SessionStore      = (*SQLiteStore)(nil)
-	_ Checkpointer      = (*SQLiteStore)(nil)
-	_ CheckpointClearer = (*SQLiteStore)(nil)
-	_ BranchStore       = (*SQLiteStore)(nil)
+	_ session.SessionStore      = (*Store)(nil)
+	_ session.Checkpointer      = (*Store)(nil)
+	_ session.CheckpointClearer = (*Store)(nil)
+	_ session.BranchStore       = (*Store)(nil)
 )
 
-func (s *SQLiteStore) Create(ctx context.Context, sess *Session) error {
+func (s *Store) Create(ctx context.Context, sess *session.Session) error {
 	metaJSON, err := json.Marshal(sess.Metadata)
 	if err != nil {
 		return err
@@ -136,7 +160,7 @@ func (s *SQLiteStore) Create(ctx context.Context, sess *Session) error {
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) Get(ctx context.Context, sessionID string) (*Session, error) {
+func (s *Store) Get(ctx context.Context, sessionID string) (*session.Session, error) {
 	var (
 		stateStr, metaJSON, cpJSON string
 		turnCount                  int
@@ -153,7 +177,7 @@ func (s *SQLiteStore) Get(ctx context.Context, sessionID string) (*Session, erro
 		return nil, err
 	}
 
-	sess := &Session{
+	sess := &session.Session{
 		ID:        sessionID,
 		State:     parseState(stateStr),
 		TurnCount: turnCount,
@@ -162,7 +186,7 @@ func (s *SQLiteStore) Get(ctx context.Context, sessionID string) (*Session, erro
 	}
 	_ = json.Unmarshal([]byte(metaJSON), &sess.Metadata)
 	if cpJSON != "" {
-		var cp Checkpoint
+		var cp session.Checkpoint
 		if json.Unmarshal([]byte(cpJSON), &cp) == nil && !cp.Cleared {
 			sess.LastCheckpoint = &cp
 		}
@@ -186,11 +210,11 @@ func (s *SQLiteStore) Get(ctx context.Context, sessionID string) (*Session, erro
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sess.Messages = EnsureToolResultPairing(sess.Messages)
+	sess.Messages = session.EnsureToolResultPairing(sess.Messages)
 	return sess, nil
 }
 
-func (s *SQLiteStore) List(ctx context.Context) ([]*SessionSummary, error) {
+func (s *Store) List(ctx context.Context) ([]*session.SessionSummary, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, state, turn_count, created_at, updated_at, first_message FROM sessions ORDER BY updated_at DESC`,
 	)
@@ -198,9 +222,9 @@ func (s *SQLiteStore) List(ctx context.Context) ([]*SessionSummary, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []*SessionSummary
+	var out []*session.SessionSummary
 	for rows.Next() {
-		var item SessionSummary
+		var item session.SessionSummary
 		if err := rows.Scan(&item.ID, &item.State, &item.TurnCount, &item.CreatedAt, &item.UpdatedAt, &item.FirstMessage); err != nil {
 			return nil, err
 		}
@@ -209,12 +233,12 @@ func (s *SQLiteStore) List(ctx context.Context) ([]*SessionSummary, error) {
 	return out, rows.Err()
 }
 
-func (s *SQLiteStore) Delete(ctx context.Context, sessionID string) error {
+func (s *Store) Delete(ctx context.Context, sessionID string) error {
 	_, err := s.db.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?`, sessionID)
 	return err
 }
 
-func (s *SQLiteStore) AppendMessage(ctx context.Context, sessionID string, msg message.Message) error {
+func (s *Store) AppendMessage(ctx context.Context, sessionID string, msg message.Message) error {
 	b, err := json.Marshal(msg)
 	if err != nil {
 		return err
@@ -257,7 +281,7 @@ func (s *SQLiteStore) AppendMessage(ctx context.Context, sessionID string, msg m
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) UpdateState(ctx context.Context, sessionID string, state State) error {
+func (s *Store) UpdateState(ctx context.Context, sessionID string, state session.State) error {
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE sessions SET state = ?, updated_at = ? WHERE id = ?`,
 		state.String(), time.Now().UnixMilli(), sessionID,
@@ -265,7 +289,7 @@ func (s *SQLiteStore) UpdateState(ctx context.Context, sessionID string, state S
 	return err
 }
 
-func (s *SQLiteStore) WriteCheckpoint(ctx context.Context, sessionID string, cp Checkpoint) error {
+func (s *Store) WriteCheckpoint(ctx context.Context, sessionID string, cp session.Checkpoint) error {
 	cp.CreatedAt = time.Now().UnixMilli()
 	var payload string
 	if !cp.Cleared {
@@ -282,7 +306,7 @@ func (s *SQLiteStore) WriteCheckpoint(ctx context.Context, sessionID string, cp 
 	return err
 }
 
-func (s *SQLiteStore) ReadLastCheckpoint(ctx context.Context, sessionID string) (*Checkpoint, error) {
+func (s *Store) ReadLastCheckpoint(ctx context.Context, sessionID string) (*session.Checkpoint, error) {
 	var cpJSON string
 	err := s.db.QueryRowContext(ctx, `SELECT checkpoint_json FROM sessions WHERE id = ?`, sessionID).Scan(&cpJSON)
 	if err == sql.ErrNoRows || cpJSON == "" {
@@ -291,7 +315,7 @@ func (s *SQLiteStore) ReadLastCheckpoint(ctx context.Context, sessionID string) 
 	if err != nil {
 		return nil, err
 	}
-	var cp Checkpoint
+	var cp session.Checkpoint
 	if err := json.Unmarshal([]byte(cpJSON), &cp); err != nil {
 		return nil, err
 	}
@@ -301,24 +325,24 @@ func (s *SQLiteStore) ReadLastCheckpoint(ctx context.Context, sessionID string) 
 	return &cp, nil
 }
 
-func (s *SQLiteStore) ClearCheckpoint(ctx context.Context, sessionID string) error {
-	return s.WriteCheckpoint(ctx, sessionID, Checkpoint{Cleared: true})
+func (s *Store) ClearCheckpoint(ctx context.Context, sessionID string) error {
+	return s.WriteCheckpoint(ctx, sessionID, session.Checkpoint{Cleared: true})
 }
 
-func (s *SQLiteStore) Fork(ctx context.Context, srcID, atMessageUID, newID string) (string, error) {
+func (s *Store) Fork(ctx context.Context, srcID, atMessageUID, newID string) (string, error) {
 	src, err := s.Get(ctx, srcID)
 	if err != nil {
 		return "", err
 	}
 	if src == nil {
-		return "", fmt.Errorf("session: 源会话 %q 不存在", srcID)
+		return "", fmt.Errorf("session/sqlitestore: 源会话 %q 不存在", srcID)
 	}
 	msgs, err := sliceMessagesUpTo(src.Messages, atMessageUID)
 	if err != nil {
 		return "", err
 	}
 	if newID == "" {
-		newID = NewSession().ID
+		newID = session.NewSession().ID
 	}
 	now := time.Now()
 	meta := src.Metadata
@@ -330,9 +354,9 @@ func (s *SQLiteStore) Fork(ctx context.Context, srcID, atMessageUID, newID strin
 			turns++
 		}
 	}
-	if err := s.Create(ctx, &Session{
+	if err := s.Create(ctx, &session.Session{
 		ID:        newID,
-		State:     StateIdle,
+		State:     session.StateIdle,
 		Messages:  msgs,
 		Metadata:  meta,
 		CreatedAt: now,
@@ -344,13 +368,13 @@ func (s *SQLiteStore) Fork(ctx context.Context, srcID, atMessageUID, newID strin
 	return newID, nil
 }
 
-func (s *SQLiteStore) Rewind(ctx context.Context, sessionID, toMessageUID string) error {
+func (s *Store) Rewind(ctx context.Context, sessionID, toMessageUID string) error {
 	sess, err := s.Get(ctx, sessionID)
 	if err != nil {
 		return err
 	}
 	if sess == nil {
-		return fmt.Errorf("session: 会话 %q 不存在", sessionID)
+		return fmt.Errorf("session/sqlitestore: 会话 %q 不存在", sessionID)
 	}
 	var kept []message.Message
 	if toMessageUID != "" {
@@ -393,24 +417,63 @@ func (s *SQLiteStore) Rewind(ctx context.Context, sessionID, toMessageUID string
 	}
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE sessions SET state = ?, turn_count = ?, first_message = ?, checkpoint_json = '', updated_at = ? WHERE id = ?`,
-		StateIdle.String(), turns, firstMessagePreview(kept), now, sessionID,
+		session.StateIdle.String(), turns, firstMessagePreview(kept), now, sessionID,
 	); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func parseState(s string) State {
+func sliceMessagesUpTo(msgs []message.Message, targetUID string) ([]message.Message, error) {
+	if targetUID == "" {
+		out := make([]message.Message, len(msgs))
+		copy(out, msgs)
+		return session.EnsureToolResultPairing(out), nil
+	}
+	cut := -1
+	for i, m := range msgs {
+		if m.UID == targetUID {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 {
+		return nil, fmt.Errorf("session/sqlitestore: 未找到消息 UID %q", targetUID)
+	}
+	out := make([]message.Message, cut+1)
+	copy(out, msgs[:cut+1])
+	return session.EnsureToolResultPairing(out), nil
+}
+
+func firstMessagePreview(msgs []message.Message) string {
+	for _, m := range msgs {
+		if m.IsMeta {
+			continue
+		}
+		text := message.ExtractText(m)
+		if text == "" {
+			continue
+		}
+		if utf8.RuneCountInString(text) <= 80 {
+			return text
+		}
+		r := []rune(text)
+		return string(r[:80]) + "..."
+	}
+	return ""
+}
+
+func parseState(s string) session.State {
 	switch s {
 	case "running":
-		return StateRunning
+		return session.StateRunning
 	case "requires_action":
-		return StateRequiresAction
+		return session.StateRequiresAction
 	case "suspended":
-		return StateSuspended
+		return session.StateSuspended
 	case "completed":
-		return StateCompleted
+		return session.StateCompleted
 	default:
-		return StateIdle
+		return session.StateIdle
 	}
 }

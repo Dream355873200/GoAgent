@@ -128,22 +128,14 @@ func TestCheckpoint_MixedWithMessages(t *testing.T) {
 	}
 }
 
-// SQLiteStore / FileStore / MemoryStore 共同覆盖：持久 Checkpoint + Clear、Fork、Rewind 与摘要列表。
-func TestStores_SQLiteFileMemory_ForkRewindCheckpoint(t *testing.T) {
+// FileStore / MemoryStore 共同覆盖：持久 Checkpoint + Clear、Fork、Rewind 与摘要列表（SQLite 见 session/sqlitestore）。
+func TestStores_FileMemory_ForkRewindCheckpoint(t *testing.T) {
 	stores := []struct {
 		name  string
 		makeS func(t *testing.T) SessionStore
 	}{
 		{"Memory", func(t *testing.T) SessionStore { return NewMemoryStore() }},
 		{"File", func(t *testing.T) SessionStore { return NewFileStore(t.TempDir()) }},
-		{"SQLite", func(t *testing.T) SessionStore {
-			s, err := NewSQLiteStore(filepath.Join(t.TempDir(), "sessions.db"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = s.Close() })
-			return s
-		}},
 	}
 
 	for _, sc := range stores {
